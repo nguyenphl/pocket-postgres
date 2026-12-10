@@ -71,9 +71,13 @@ SPEC = {
 				{
 					"tag": "Why-Not",
 					"heading": "Hỏi ngược: Tại sao COUNT(*) không trả về 0ms từ 1 biến đếm tổng?",
-					"body": "Vì MVCC! Ở cùng 1 thời điểm, Transaction A (mở trước) và Transaction B (mở sau) nhìn thấy số dòng sống (xmin/xmax) KHÁC NHAU. Một biến đếm toàn cục duy nhất sẽ phá vỡ Isolation.",
-					"fact": "Ngoại lệ: Bảng nhỏ (<50k dòng) hoặc có Visibility Map all-visible vẫn Index-Only Scan rất nhanh; Dashboard lớn dùng `pg_class.reltuples`.",
-					"takeaway": "MVCC giúp reader không lock writer, đánh đổi bằng việc COUNT(*) phải kiểm tra visibility từng tuple.",
+					"body": (
+						"1) Do MVCC: tại cùng 1 thời điểm, Tx A (mở lúc 10:00:01) và Tx B (mở lúc 10:00:05) có thể nhìn thấy số dòng sống (xmin/xmax) KHÁC NHAU. Không thể có 1 con số duy nhất đúng cho mọi session.\n"
+						"2) Nếu dùng 1 biến đếm chung rồi khoá lại mỗi lần INSERT/DELETE, toàn bộ hệ thống sẽ nghẽn cổ chai ở 1 lock duy nhất (mất hết lợi thế song song của MVCC).\n"
+						"3) Vì vậy Postgres phải quét Index (hoặc Heap) kiểm tra Visibility Map xem từng dòng có hợp lệ với snapshot hiện tại không."
+					),
+					"fact": "Ngoại lệ: Nếu bảng ít ghi và Visibility Map đánh dấu các trang đều `all-visible`, Index-Only Scan vẫn đếm rất nhanh; trên dashboard chỉ cần số gần đúng hãy đọc `reltuples` từ `pg_class` (~0ms).",
+					"takeaway": "MVCC đổi tốc độ COUNT(*) lấy khả năng đọc-ghi song song không khoá lẫn nhau.",
 				},
 			],
 		},
@@ -106,12 +110,18 @@ SPEC = {
 				{
 					"tag": "Why-Not",
 					"heading": "Hỏi ngược: Sao không nhét thẳng cột SELECT vào Composite Index luôn mà tách INCLUDE?",
-					"body": "Key của B-Tree bị nhân bản lên CẢ Branch/Internal Nodes (nằm trong RAM để điều hướng) lẫn Leaf Nodes. Nhét thêm cột SELECT (vd: `total_amount` hay `VARCHAR`) làm phình Branch Nodes -> giảm fan-out trên page 8KB, cây sâu hơn và tốn RAM `shared_buffers`.",
+					"body": (
+						"Ví dụ query: WHERE tenant_id=10 AND status='paid' AND created_at>='2026-12-01' ORDER BY created_at DESC, nhưng SELECT thêm total_amount:\n\n"
+						"1) Cột SELECT không tham gia lọc/sắp xếp: Nếu đưa total_amount vào Key thứ 4, B-Tree phải duy trì thứ tự sắp xếp theo total_amount bên trong từng nhóm (tenant_id, status, created_at) -> tăng chi phí so sánh và tách trang (page split) vô ích.\n"
+						"2) Phình Branch Nodes & giảm Fan-out RAM: Key của B-Tree nằm ở CẢ Branch/Internal nodes (tầng điều hướng giữ trong RAM) lẫn Leaf nodes. INCLUDE (non-key) CHỈ nằm ở Leaf nodes -> giữ tầng Branch mỏng, chứa nhiều nhánh hơn trên mỗi page 8KB, ít đẩy hot pages khỏi shared_buffers.\n"
+						"3) Chi phí khi UPDATE cột payload: Nếu total_amount hay đổi (hoàn tiền, chỉnh giá), khi là Key mọi thay đổi tác động trực tiếp lên đường dẫn sắp xếp khoá gây phân mảnh; khi ở INCLUDE chỉ cập nhật payload ở lá.\n"
+						"4) Tái sử dụng & Giới hạn key length: Một key gọn (tenant_id, status, created_at) phục vụ chung nhiều query chỉ khác cột SELECT; ngoài ra nhiều DBMS giới hạn max key length nhưng INCLUDE chứa được payload lớn hơn."
+					),
 					"diagram": (
 						"Composite Key (a,b,c,d): d nằm ở CẢ Branch + Leaf\n"
 						"INCLUDE (d) trên (a,b,c): d CHỈ ở Leaf (nhẹ Branch!)"
 					),
-					"fact": "Ngoại lệ: MySQL InnoDB không hỗ trợ `INCLUDE`, nên ở InnoDB vẫn phải nhét cột cover vào cuối Composite Index.",
+					"fact": "Khi nào dùng Composite thuần? (a) Khi thật sự lọc/JOIN/GROUP BY/ORDER BY cột đó; (b) MySQL InnoDB không hỗ trợ INCLUDE nên vẫn phải đặt cột cover ở cuối key; (c) Bảng rất ít ghi và cột nhỏ gọn.",
 					"takeaway": "Tách rạch ròi giữa Tìm kiếm/Sắp xếp (Key) và Dữ liệu trả về (INCLUDE Payload).",
 				},
 			],
@@ -157,9 +167,13 @@ SPEC = {
 				{
 					"tag": "Why-Not",
 					"heading": "Hỏi ngược: Sao không dùng bảng SKIP LOCKED thay hẳn Kafka/RabbitMQ cho mọi hệ thống?",
-					"body": "Polling DB liên tục ở throughput cao (>10k msg/s) tạo hàng triệu Dead Tuples -> áp lực Vacuum, WAL và IOPS khổng lồ cho DB chính. Postgres cũng không có fan-out nhiều Consumer Group đọc lại log như Kafka.",
-					"fact": "Ngoại lệ: Hệ thống vừa (<500 job/s) dùng `SKIP LOCKED` rất gọn vì bớt được 1 hạ tầng vận hành.",
-					"takeaway": "SKIP LOCKED cho job queue nhẹ; Kafka/RabbitMQ cho fan-out, replay và throughput lớn.",
+					"body": (
+						"1) Write Amplification & Bloat: Mỗi job đi qua trạng thái NEW -> PROCESSING -> DONE là ít nhất 2–3 lần UPDATE/DELETE trên Heap, sinh hàng triệu Dead Tuples ở tải >5.000–10.000 job/s -> Autovacuum & WAL IOPS quá tải, kéo chậm cả DB OLTP chính.\n"
+						"2) Thiếu Fan-out & Replay: 1 event 'OrderCreated' cần 4 service (Payment, Inventory, Email, Analytics) cùng đọc độc lập với tốc độ khác nhau, hoặc cần tua lại (replay) 7 ngày trước — DB table xoá/update xong là mất dấu.\n"
+						"3) Connection exhaustion: Hàng trăm worker polling `SELECT ... FOR UPDATE SKIP LOCKED` mỗi 100ms đốt liên tục connection & CPU DB."
+					),
+					"fact": "Ngoại lệ: Với hệ thống vừa (<300–500 job/s) hoặc muốn kiến trúc đơn giản tối đa (không phải vận hành thêm Kafka/RabbitMQ), `SKIP LOCKED` + `LISTEN/NOTIFY` trên Postgres lại là lựa chọn cực kỳ thực tế.",
+					"takeaway": "SKIP LOCKED cho job queue nhẹ cùng DB; Kafka/RabbitMQ cho fan-out nhiều consumer, replay log và throughput cao.",
 				},
 			],
 		},
@@ -544,9 +558,14 @@ SPEC = {
 		{
 			"tag": "B-Tree",
 			"q": "Tại sao không nhét thẳng cột SELECT vào Composite Index luôn mà phải tách INCLUDE?",
-			"physics": "Key của B-Tree bị nhân bản lên CẢ Branch/Internal Nodes (tầng điều hướng trong RAM) lẫn Leaf Nodes. Nhét thêm cột lớn làm giảm fan-out trên mỗi page 8KB -> cây sâu hơn, tốn RAM shared_buffers hơn và buộc B-Tree sort vô ích theo cột đó.",
-			"senior": "Chỉ đưa cột WHERE/JOIN/ORDER BY vào Key; cột chỉ cần ở SELECT đẩy vào INCLUDE (chỉ nằm ở Leaf Nodes để đạt Index-Only Scan).",
-			"exception": "MySQL InnoDB không hỗ trợ cú pháp INCLUDE nên vẫn phải đặt cột cover ở cuối Composite Index.",
+			"physics": (
+				"1) B-Tree phải duy trì sắp xếp theo cột SELECT ở mọi cấp dù không WHERE/ORDER BY -> tăng page split.\n"
+				"2) Key nằm ở CẢ Branch nodes (RAM) lẫn Leaf nodes -> giảm fan-out trên page 8KB, đẩy hot pages khỏi shared_buffers.\n"
+				"3) UPDATE cột payload khi nằm trong Key gây xáo trộn đường dẫn cây khoá.\n"
+				"4) Một key gọn dùng chung cho nhiều query SELECT khác nhau và không chạm giới hạn key length."
+			),
+			"senior": "Chỉ đưa cột WHERE/JOIN/ORDER BY vào Key; cột chỉ cần ở SELECT đẩy vào INCLUDE (chỉ nằm ở tầng lá để Index-Only Scan).",
+			"exception": "Khi thật sự lọc/JOIN/ORDER BY cột đó, hoặc trên MySQL InnoDB (không có INCLUDE) nên vẫn phải ghép cuối Composite Index.",
 		},
 		{
 			"tag": "Index",
