@@ -68,6 +68,13 @@ SPEC = {
 					"code": "SELECT pid, state, now() - xact_start AS age FROM pg_stat_activity WHERE state != 'idle';",
 					"takeaway": "Luôn set idle_in_transaction_session_timeout để tránh chặn Autovacuum.",
 				},
+				{
+					"tag": "Why-Not",
+					"heading": "Hỏi ngược: Tại sao COUNT(*) không trả về 0ms từ 1 biến đếm tổng?",
+					"body": "Vì MVCC! Ở cùng 1 thời điểm, Transaction A (mở trước) và Transaction B (mở sau) nhìn thấy số dòng sống (xmin/xmax) KHÁC NHAU. Một biến đếm toàn cục duy nhất sẽ phá vỡ Isolation.",
+					"fact": "Ngoại lệ: Bảng nhỏ (<50k dòng) hoặc có Visibility Map all-visible vẫn Index-Only Scan rất nhanh; Dashboard lớn dùng `pg_class.reltuples`.",
+					"takeaway": "MVCC giúp reader không lock writer, đánh đổi bằng việc COUNT(*) phải kiểm tra visibility từng tuple.",
+				},
 			],
 		},
 		{
@@ -95,6 +102,17 @@ SPEC = {
 					"body": "1) Bảng còn quá nhỏ. 2) Query lấy >15–20% số dòng bảng. 3) Bọc cột trong hàm: WHERE LOWER(email)=... (phải tạo expression index). 4) Lệch kiểu dữ liệu hoặc Composite Index sai thứ tự cột trái nhất.",
 					"code": "-- Sai: WHERE DATE(created_at) = '2026-12-01'\n-- Đúng: WHERE created_at >= '2026-12-01' AND created_at < '2026-12-02'",
 					"takeaway": "Luôn giữ cột index trần (sargable), không bọc hàm lên cột khi WHERE.",
+				},
+				{
+					"tag": "Why-Not",
+					"heading": "Hỏi ngược: Sao không nhét thẳng cột SELECT vào Composite Index luôn mà tách INCLUDE?",
+					"body": "Key của B-Tree bị nhân bản lên CẢ Branch/Internal Nodes (nằm trong RAM để điều hướng) lẫn Leaf Nodes. Nhét thêm cột SELECT (vd: `total_amount` hay `VARCHAR`) làm phình Branch Nodes -> giảm fan-out trên page 8KB, cây sâu hơn và tốn RAM `shared_buffers`.",
+					"diagram": (
+						"Composite Key (a,b,c,d): d nằm ở CẢ Branch + Leaf\n"
+						"INCLUDE (d) trên (a,b,c): d CHỈ ở Leaf (nhẹ Branch!)"
+					),
+					"fact": "Ngoại lệ: MySQL InnoDB không hỗ trợ `INCLUDE`, nên ở InnoDB vẫn phải nhét cột cover vào cuối Composite Index.",
+					"takeaway": "Tách rạch ròi giữa Tìm kiếm/Sắp xếp (Key) và Dữ liệu trả về (INCLUDE Payload).",
 				},
 			],
 		},
@@ -135,6 +153,13 @@ SPEC = {
 					"heading": "Tránh Deadlock như thế nào?",
 					"body": "Deadlock xảy ra khi Tx1 khoá A chờ B, Tx2 khoá B chờ A. Cách phòng: mọi transaction phải khoá tài nguyên theo CÙNG MỘT THỨ TỰ (vd: sort id tăng dần trước khi UPDATE).",
 					"takeaway": "Khoá theo thứ tự ID cố định + giữ transaction ngắn nhất có thể.",
+				},
+				{
+					"tag": "Why-Not",
+					"heading": "Hỏi ngược: Sao không dùng bảng SKIP LOCKED thay hẳn Kafka/RabbitMQ cho mọi hệ thống?",
+					"body": "Polling DB liên tục ở throughput cao (>10k msg/s) tạo hàng triệu Dead Tuples -> áp lực Vacuum, WAL và IOPS khổng lồ cho DB chính. Postgres cũng không có fan-out nhiều Consumer Group đọc lại log như Kafka.",
+					"fact": "Ngoại lệ: Hệ thống vừa (<500 job/s) dùng `SKIP LOCKED` rất gọn vì bớt được 1 hạ tầng vận hành.",
+					"takeaway": "SKIP LOCKED cho job queue nhẹ; Kafka/RabbitMQ cho fan-out, replay và throughput lớn.",
 				},
 			],
 		},
@@ -201,6 +226,13 @@ SPEC = {
 					"code": "pg_basebackup -D /backup/base -Fp -Xs -P\n-- recovery.signal: recovery_target_time = '2026-12-10 08:00:00'",
 					"fact": "Transactional Outbox + Logical Replication WAL đảm bảo KHÔNG BAO GIỜ bị lệch dữ liệu giữa DB và Kafka (Dual-Write problem).",
 					"takeaway": "PITR = pg_basebackup + WAL archive; Outbox + Debezium giải quyết bài toán Dual-Write.",
+				},
+				{
+					"tag": "Why-Not",
+					"heading": "Hỏi ngược: Đã có Outbox ở Producer rồi, sao Consumer vẫn cần Inbox Table?",
+					"body": "Debezium/Kafka đảm bảo At-Least-Once. Nếu Consumer xử lý xong nghiệp vụ nhưng crash ngay trước khi commit offset Kafka, lần chạy lại sẽ nhận ĐÚNG message đó lần 2!",
+					"code": "INSERT INTO inbox_messages(msg_id) VALUES ($1) ON CONFLICT DO NOTHING;",
+					"takeaway": "Outbox bảo vệ đầu gửi (chống mất event); Inbox bảo vệ đầu nhận (chống xử lý trùng).",
 				},
 			],
 		},
