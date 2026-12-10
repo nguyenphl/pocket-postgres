@@ -12,8 +12,12 @@ SPEC = {
 			"steps": [
 				{
 					"tag": "Bản chất",
-					"heading": "Process-per-connection & Bộ nhớ",
-					"body": "Mỗi kết nối client tới Postgres tạo 1 OS backend process riêng (nên >300 kết nối trực tiếp dễ ngốn RAM -> cần PgBouncer). Dữ liệu đọc/ghi qua Shared Buffers (8KB pages) trước khi xuống đĩa.",
+					"heading": "Process-per-connection & Bộ nhớ (Shared Buffers vs OS Page Cache)",
+					"body": (
+						"1) Process-per-connection: Mỗi kết nối client tới Postgres sinh ra 1 OS backend process riêng (tốn ~5–10MB RAM/process + context switch + tranh chấp ProcArray lock). Vì vậy 2.000 kết nối trực tiếp dễ làm sập RAM server.\n"
+						"2) Dual Caching: Khi đọc/ghi, Postgres kiểm tra Shared Buffers (các page 8KB của riêng Postgres, thường set ~25% RAM). Nếu miss, nó gọi syscall đọc qua OS Page Cache (~50% RAM còn lại) rồi mới xuống đĩa.\n"
+						"3) Dirty Pages: Dữ liệu sửa trên Shared Buffers chưa xuống Heap ngay mà được Background Writer / Checkpointer đẩy định kỳ."
+					),
 					"diagram": (
 						"[App Pods x500] ──▶ [PgBouncer Pool]\n"
 						"                        │ (20 conns)\n"
@@ -23,15 +27,19 @@ SPEC = {
 						"      ▼                 ▼\n"
 						"[WAL (Seq Write)]   [Heap / Index Disk]"
 					),
-					"code": "Client -> Postmaster -> Backend Process -> Shared Buffers (8KB) -> WAL -> Disk",
-					"takeaway": "Postgres dùng process-per-connection; ghi WAL tuần tự trước khi flush page ngẫu nhiên.",
+					"code": "SHOW wal_level; -- replica / logical\nSHOW shared_buffers; -- thường ~25% RAM server",
+					"takeaway": "Postgres dùng process-per-connection (nên cần PgBouncer); kết hợp Shared Buffers + OS Page Cache.",
 				},
 				{
 					"tag": "Thực tế",
-					"heading": "Tại sao WAL (Write-Ahead Log) giúp ghi nhanh & an toàn?",
-					"body": "Thay vì cập nhật ngay trang dữ liệu nằm rải rác trên ổ đĩa (random I/O chậm), Postgres ghi thay đổi tuần tự vào WAL rồi mới báo COMMIT thành công. Nếu sập nguồn, replay WAL để khôi phục.",
-					"code": "SHOW wal_level; -- replica / logical\nSHOW shared_buffers; -- thường ~25% RAM server",
-					"takeaway": "WAL biến random write thành sequential write và đảm bảo Durability (chữ D trong ACID).",
+					"heading": "Tại sao WAL (Write-Ahead Log) giúp ghi vừa nhanh vừa an toàn?",
+					"body": (
+						"1) Random I/O vs Sequential I/O: Cập nhật trực tiếp vào các page 8KB nằm rải rác trên đĩa (Heap & nhiều B-Tree) là random I/O rất chậm.\n"
+						"2) Nguyên tắc Write-Ahead: Postgres chỉ ghi thay đổi tuần tự vào cuối file WAL (sequential write cực nhanh) và gọi `fsync` rồi báo COMMIT thành công ngay.\n"
+						"3) Crash Recovery: Nếu mất điện trước khi Checkpointer flush dirty pages từ RAM xuống Heap, lúc khởi động lại Postgres replay WAL từ checkpoint gần nhất -> không mất dữ liệu (Durability)."
+					),
+					"fact": "Lệnh `CHECKPOINT` tự động gom các dirty page đẩy xuống đĩa để giới hạn thời gian replay WAL khi restart.",
+					"takeaway": "WAL biến random write thành sequential write và đảm bảo chữ D (Durability) trong ACID.",
 				},
 				{
 					"tag": "Phỏng vấn",
@@ -133,16 +141,25 @@ SPEC = {
 			"steps": [
 				{
 					"tag": "Bản chất",
-					"heading": "Cost vs Actual Time & Buffers",
-					"body": "EXPLAIN chỉ là ước lượng; EXPLAIN (ANALYZE, BUFFERS) chạy thật và cho thấy actual rows vs estimated rows. Nếu estimated=10 mà actual=500.000 -> thống kê ANALYZE bị cũ dẫn tới chọn sai Join plan!",
+					"heading": "Cost vs Actual Time, Buffers & Cache Hit",
+					"body": (
+						"1) EXPLAIN thường chỉ đoán từ thống kê `pg_statistic`; EXPLAIN (ANALYZE, BUFFERS) chạy thật và in ra thời gian + số page 8KB thực sự đọc.\n"
+						"2) Soi `estimated rows` vs `actual rows`: nếu lệch >10x (vd: đoán 5 dòng mà thật là 500.000 dòng) -> planner chọn sai thuật toán Join -> chạy `ANALYZE` ngay!\n"
+						"3) Soi `Buffers`: `shared hit` (trúng RAM) vs `shared read` (phải đọc đĩa vật lý) vs `temp written` (tràn `work_mem` ra file tạm trên đĩa)."
+					),
 					"code": "EXPLAIN (ANALYZE, BUFFERS) SELECT * FROM orders WHERE user_id = 42;",
-					"takeaway": "So sánh estimated vs actual rows và xem Buffers shared hit/read để tìm I/O.",
+					"takeaway": "So sánh estimated vs actual rows và xem Buffers shared hit/read/temp để tìm đúng điểm nghẽn I/O.",
 				},
 				{
 					"tag": "Thực tế",
 					"heading": "Nested Loop vs Hash Join vs Merge Join",
-					"body": "Nested Loop: tốt khi tập ngoài nhỏ + tập trong có index. Hash Join: tốt cho 2 bảng vừa/lớn join bằng dấu = (tốn work_mem). Merge Join: cực nhanh khi cả 2 đầu đã sort sẵn.",
-					"takeaway": "Nếu Hash Join tràn ra đĩa (Temp Read/Written), tăng work_mem cho session/query đó.",
+					"body": (
+						"1) Nested Loop: Duyệt từng dòng bảng ngoài, tra B-Tree bảng trong -> nhanh nhất khi bảng ngoài nhỏ (< vài nghìn dòng) và bảng trong có Index.\n"
+						"2) Hash Join: Build bảng băm của bảng nhỏ hơn vào RAM (`work_mem`), rồi quét bảng lớn đối chiếu O(1) -> tối ưu cho 2 bảng vừa/lớn join bằng `=`.\n"
+						"3) Merge Join: Kẹp 2 đầu đã sắp xếp sẵn (từ Index hoặc Sort) chạy 1 lượt song song -> cực nhanh với tập rất lớn đã sort."
+					),
+					"fact": "Nếu Hash Join hoặc Sort bị tràn `work_mem`, Postgres ghi `temp read/written` xuống đĩa làm chậm gấp 10–50 lần.",
+					"takeaway": "Hiểu rõ điều kiện tối ưu của từng Join và chỉnh `work_mem` theo session cho query nặng.",
 				},
 			],
 		},
@@ -612,9 +629,76 @@ SPEC = {
 		{
 			"tag": "MQ vs DB",
 			"q": "Tại sao không dùng bảng `jobs` trên Postgres (`SKIP LOCKED`) thay hẳn Kafka/RabbitMQ cho mọi thứ?",
-			"physics": "Polling DB liên tục ở throughput cực cao (>10k msg/s) tạo áp lực Dead Tuples + Vacuum + WAL + IOPS khổng lồ cho DB chính đang phục vụ OLTP. Postgres cũng không có cơ chế fan-out nhiều consumer group độc lập như Kafka log.",
-			"senior": "Dùng `SKIP LOCKED` cho queue nhẹ (<500 job/s) hoặc hệ thống đơn giản; dùng Kafka/RabbitMQ khi cần fan-out, replay log, hoặc throughput hàng chục nghìn msg/s.",
+			"physics": (
+				"1) Write Amplification & Dead Tuples: Mỗi job đổi trạng thái NEW -> RUNNING -> DONE tạo 2-3 tuple mới trên Heap, sinh hàng triệu Dead Tuples ở tải >5.000 msg/s -> Autovacuum & WAL IOPS quá tải.\n"
+				"2) Không hỗ trợ Fan-out & Replay: 1 event cần 4 service đọc độc lập với tốc độ khác nhau hoặc tua lại 7 ngày trước — DB queue xoá/xong là mất.\n"
+				"3) Polling đốt Connection: Hàng trăm worker SELECT mỗi 50-100ms chiếm connection pool của DB chính."
+			),
+			"senior": "Dùng `SKIP LOCKED` cho queue nhẹ (<500 job/s) cùng DB; dùng Kafka/RabbitMQ khi cần fan-out nhiều consumer, replay log hoặc throughput lớn.",
 			"exception": "Startup/hệ thống vừa dùng `SKIP LOCKED` trên Postgres rất gọn vì bớt hẳn 1 hạ tầng vận hành.",
+		},
+		{
+			"tag": "Pagination",
+			"q": "Tại sao không dùng `LIMIT 20 OFFSET 1000000` cho phân trang sâu?",
+			"physics": (
+				"1) Postgres không nhảy thẳng tới vị trí 1.000.000 được vì MVCC cần kiểm tra từng dòng xem có còn sống với snapshot hiện tại không.\n"
+				"2) Nó buộc phải quét/đọc đủ 1.000.020 dòng qua Index (hoặc Heap), rồi VỨT BỎ 1.000.000 dòng đầu -> độ phức tạp O(N) càng lật trang sâu càng chậm dần đều và đốt CPU/I/O.\n"
+				"3) Nếu có dòng mới chèn vào lúc đang lật trang, kết quả bị trượt lặp dòng (duplicate rows)."
+			),
+			"senior": "Dùng Keyset (Cursor) Pagination: `WHERE (created_at, id) < ($last_ts, $last_id) ORDER BY created_at DESC, id DESC LIMIT 20` để nhảy thẳng bằng B-Tree trong O(log N).",
+			"exception": "Admin dashboard cần nhảy tới đúng 'Trang số 47' và tổng dòng nhỏ (<10.000) vẫn dùng OFFSET được.",
+		},
+		{
+			"tag": "Migration",
+			"q": "Tại sao không chạy thẳng `ALTER TABLE ADD CONSTRAINT ...` hoặc `CREATE INDEX` giờ cao điểm?",
+			"physics": (
+				"1) `CREATE INDEX` thường giữ `ShareLock` suốt thời gian dựng index (vài phút tới hàng giờ trên bảng lớn) -> chặn MỌI lệnh INSERT/UPDATE/DELETE.\n"
+				"2) `ALTER TABLE ADD CHECK/FK` mặc định giữ `AccessExclusiveLock` (hoặc `ShareRowExclusiveLock`) để quét toàn bộ bảng -> cả đọc lẫn ghi đều xếp hàng chờ và timeout dây chuyền.\n"
+				"3) Nếu chính lệnh ALTER đó đang phải chờ 1 SELECT chạy chậm phía trước, nó đứng chặn luôn mọi query mới tới phía sau (Lock Queue Pileup)!"
+			),
+			"senior": "Đặt `SET lock_timeout = '3s'`, dùng `CREATE INDEX CONCURRENTLY`, và với constraint luôn đi 2 bước: `ADD CONSTRAINT ... NOT VALID` -> `VALIDATE CONSTRAINT`.",
+			"exception": "Bảng mới tạo chưa có traffic hoặc môi trường dev/bảo trì offline.",
+		},
+		{
+			"tag": "Vacuum",
+			"q": "Tại sao bảng bị phình (bloat) không chạy `VACUUM FULL` cho sạch đĩa luôn?",
+			"physics": (
+				"1) `VACUUM` thường chạy song song không chặn đọc/ghi, nhưng chỉ đánh dấu chỗ trống bên trong file để Postgres tự tái sử dụng chứ KHÔNG trả dung lượng về OS.\n"
+				"2) `VACUUM FULL` tạo hẳn 1 bản sao bảng mới gọn đẹp và đổi tên, nên giữ **`AccessExclusiveLock`** chặn 100% SELECT/INSERT/UPDATE/DELETE suốt thời gian chạy (có thể mất hàng giờ) và cần gấp đôi dung lượng đĩa tạm!"
+			),
+			"senior": "Giữ Autovacuum chạy đều (`idle_in_transaction_session_timeout` ngắn); khi cần thu hồi đĩa zero-downtime dùng extension `pg_repack`.",
+			"exception": "Khi có cửa sổ bảo trì offline hoàn toàn (downtime cho phép) hoặc bảng nhỏ vài chục MB.",
+		},
+		{
+			"tag": "Types",
+			"q": "Tại sao không dùng `ENUM` cho cột `status` và `TIMESTAMP` (không TZ) cho `created_at`?",
+			"physics": (
+				"1) `ENUM` lưu thành type nội bộ trong `pg_enum`: bạn có thể `ALTER TYPE ... ADD VALUE`, nhưng KHÔNG THỂ xoá value hoặc đổi vị trí dễ dàng (và trước PG 12 còn bị cấm chạy ADD VALUE trong transaction!).\n"
+				"2) `TIMESTAMP` (without time zone) vứt bỏ thông tin múi giờ -> khi app/DB chạy đa vùng hoặc đổi DST/UTC sẽ bị lệch giờ âm thầm dù cùng tốn 8 bytes như `TIMESTAMPTZ`!"
+			),
+			"senior": "Dùng `TEXT` + `CHECK` hoặc Lookup Table có FK cho status; luôn dùng `TIMESTAMPTZ` (lưu UTC 8 bytes) cho mọi mốc thời gian.",
+			"exception": "Enum cố định vĩnh viễn không bao giờ bỏ bớt giá trị (vd: 4 mùa, giới tính sinh học).",
+		},
+		{
+			"tag": "NULL Trap",
+			"q": "Tại sao không dùng `WHERE id NOT IN (SELECT user_id FROM banned)`?",
+			"physics": (
+				"1) SQL dùng logic 3 giá trị (TRUE, FALSE, UNKNOWN). `x NOT IN (1, 2, NULL)` tương đương `x != 1 AND x != 2 AND x != NULL`.\n"
+				"2) Mọi phép so sánh `x != NULL` đều ra `UNKNOWN` -> cả biểu thức `AND` thành `UNKNOWN` -> `WHERE` loại bỏ sạch sẽ, trả về **0 dòng** dù bảng có 1 triệu user hợp lệ!\n"
+				"3) Planner khó tối ưu `NOT IN` thành Hash Anti-Join nếu cột có khả năng nullable."
+			),
+			"senior": "Luôn dùng `NOT EXISTS (SELECT 1 FROM banned b WHERE b.user_id = u.id)`: an toàn 100% trước NULL và planner chuyển thẳng sang Anti-Join tối ưu.",
+			"exception": "Danh sách hằng số tĩnh viết tay chắc chắn không có NULL (vd: `NOT IN ('A', 'B')`).",
+		},
+		{
+			"tag": "PgBouncer",
+			"q": "Tại sao app kết nối trực tiếp Postgres dễ sập và dùng PgBouncer Transaction Mode lại có bẫy Prepared Statement?",
+			"physics": (
+				"1) Postgres tạo 1 OS process (~5–10MB RAM) cho mỗi connection -> 2.000 pod mở pool 10 conn = 20.000 process -> hết RAM và nghẽn ProcArray lock.\n"
+				"2) Ở chế độ Transaction Pooling, giữa 2 câu SQL khác transaction, client có thể bị gán sang 1 backend Postgres process KHÁC -> nếu driver tạo Session-level Prepared Statement hoặc `SET` biến session mà không dùng `SET LOCAL`, câu sau sẽ báo lỗi không tìm thấy statement hoặc rò rỉ config!"
+			),
+			"senior": "Dùng PgBouncer Transaction Pooling + dùng `SET LOCAL` trong transaction + bật hỗ trợ protocol-level prepared statements (PgBouncer 1.21+) hoặc tắt prepare ở driver.",
+			"exception": "Dịch vụ ít connection (<100 tổng) cần `LISTEN/NOTIFY` dài hạn thì dùng Session Pooling hoặc nối thẳng.",
 		},
 	],
 }
