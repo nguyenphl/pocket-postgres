@@ -1,0 +1,7 @@
+[Desktop Entry]
+Type=Application
+Name=Postgres
+Comment=PostgreSQL Interview & Mastery
+Exec=/usr/local/bin/pocket-postgres
+Terminal=false
+Categories=Education;Development;

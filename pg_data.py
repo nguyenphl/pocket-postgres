@@ -1,0 +1,330 @@
+"""Curriculum & interview bank for pocket-postgres (Basic -> Mid -> Advanced)."""
+
+SPEC = {
+	"app_id": "pocket-postgres",
+	"title": "PostgreSQL Mastery",
+	"tagline": "Cơ bản -> MVCC/Index -> Partition/Replication & Phỏng vấn thực chiến",
+	"lessons": [
+		{
+			"id": "pg_arch",
+			"level": "basic",
+			"title": "Kiến trúc Postgres, Shared Buffers & WAL",
+			"steps": [
+				{
+					"tag": "Bản chất",
+					"heading": "Process-per-connection & Bộ nhớ",
+					"body": "Mỗi kết nối client tới Postgres tạo 1 OS backend process riêng (nên >300 kết nối trực tiếp dễ ngốn RAM -> cần PgBouncer). Dữ liệu đọc/ghi qua Shared Buffers (8KB pages) trước khi xuống đĩa.",
+					"diagram": (
+						"[App Pods x500] ──▶ [PgBouncer Pool]\n"
+						"                        │ (20 conns)\n"
+						"                        ▼\n"
+						"[Backend Proc] ──▶ [Shared Buffers 8KB]\n"
+						"      │                 │ (Checkpoint)\n"
+						"      ▼                 ▼\n"
+						"[WAL (Seq Write)]   [Heap / Index Disk]"
+					),
+					"code": "Client -> Postmaster -> Backend Process -> Shared Buffers (8KB) -> WAL -> Disk",
+					"takeaway": "Postgres dùng process-per-connection; ghi WAL tuần tự trước khi flush page ngẫu nhiên.",
+				},
+				{
+					"tag": "Thực tế",
+					"heading": "Tại sao WAL (Write-Ahead Log) giúp ghi nhanh & an toàn?",
+					"body": "Thay vì cập nhật ngay trang dữ liệu nằm rải rác trên ổ đĩa (random I/O chậm), Postgres ghi thay đổi tuần tự vào WAL rồi mới báo COMMIT thành công. Nếu sập nguồn, replay WAL để khôi phục.",
+					"code": "SHOW wal_level; -- replica / logical\nSHOW shared_buffers; -- thường ~25% RAM server",
+					"takeaway": "WAL biến random write thành sequential write và đảm bảo Durability (chữ D trong ACID).",
+				},
+				{
+					"tag": "Phỏng vấn",
+					"heading": "Câu hỏi: Vì sao không cho 2.000 app pod kết nối thẳng Postgres?",
+					"body": "Trả lời: Vì mỗi connection tốn ~5–10MB RAM + OS context switch + tranh chấp lock nội bộ. Giải pháp chuẩn là đặt PgBouncer ở chế độ Transaction Pooling để tái sử dụng vài chục backend connections.",
+					"takeaway": "Luôn nhắc tới Process-per-connection và PgBouncer Transaction Pooling.",
+				},
+			],
+		},
+		{
+			"id": "pg_mvcc",
+			"level": "basic",
+			"title": "MVCC, xmin/xmax & Autovacuum",
+			"steps": [
+				{
+					"tag": "Bản chất",
+					"heading": "UPDATE không ghi đè tại chỗ (Append-only Tuple)",
+					"body": "Mỗi dòng (tuple) có xmin (tx tạo) và xmax (tx xoá/cũ). Khi UPDATE, Postgres đánh dấu xmax dòng cũ và chèn phiên bản mới. Nhờ vậy người đọc (SELECT) KHÔNG BAO GIỜ bị chặn bởi người ghi (Writer).",
+					"diagram": (
+						"UPDATE row id=1:\n"
+						" [v1: xmin=100, xmax=105] (Dead tuple)\n"
+						" [v2: xmin=105, xmax=0  ] (Live row)\n"
+						"   ▲\n"
+						"   └── Reader (tx 102) đọc v1\n"
+						"       Writer (tx 105) ghi v2 -> 0 block!"
+					),
+					"code": "SELECT ctid, xmin, xmax, id FROM orders LIMIT 3;",
+					"takeaway": "Readers don't block writers, writers don't block readers nhờ MVCC.",
+				},
+				{
+					"tag": "Bẫy",
+					"heading": "Dead Tuples, Table Bloat & Transaction ID Wraparound",
+					"body": "Dòng cũ sau UPDATE/DELETE trở thành dead tuple. Nếu Autovacuum bị tắt hoặc bị 1 transaction mở quá lâu (idle in transaction) chặn lại, bảng phình to (bloat), query chậm dần và có nguy cơ XID wraparound.",
+					"code": "SELECT pid, state, now() - xact_start AS age FROM pg_stat_activity WHERE state != 'idle';",
+					"takeaway": "Luôn set idle_in_transaction_session_timeout để tránh chặn Autovacuum.",
+				},
+			],
+		},
+		{
+			"id": "pg_index",
+			"level": "mid",
+			"title": "B-Tree, GIN, Partial & Covering Index (INCLUDE)",
+			"steps": [
+				{
+					"tag": "Bản chất",
+					"heading": "Chọn đúng loại Index theo kiểu dữ liệu & truy vấn",
+					"body": "B-Tree (mặc định): dùng cho =, <, >, BETWEEN, ORDER BY. GIN: dùng cho JSONB, Array, Full-text tsvector. BRIN: siêu nhỏ cho bảng log/time-series hàng tỷ dòng sắp xếp theo thời gian.",
+					"diagram": (
+						"Covering Index (email) INCLUDE (name):\n"
+						"  [B-Tree Leaf: email + name]\n"
+						"         │\n"
+						"         └── Trả thẳng (Index-Only Scan)\n"
+						"             (Không cần nhảy xuống Heap!)"
+					),
+					"code": "CREATE INDEX idx_orders_open ON orders (created_at) WHERE status = 'PENDING';\nCREATE INDEX idx_users_email_inc ON users (email) INCLUDE (name);",
+					"takeaway": "Partial Index giảm kích thước index; INCLUDE giúp Index-Only Scan không chạm Heap.",
+				},
+				{
+					"tag": "Bẫy",
+					"heading": "Vì sao tạo Index rồi mà Postgres vẫn Seq Scan?",
+					"body": "1) Bảng còn quá nhỏ. 2) Query lấy >15–20% số dòng bảng. 3) Bọc cột trong hàm: WHERE LOWER(email)=... (phải tạo expression index). 4) Lệch kiểu dữ liệu hoặc Composite Index sai thứ tự cột trái nhất.",
+					"code": "-- Sai: WHERE DATE(created_at) = '2026-12-01'\n-- Đúng: WHERE created_at >= '2026-12-01' AND created_at < '2026-12-02'",
+					"takeaway": "Luôn giữ cột index trần (sargable), không bọc hàm lên cột khi WHERE.",
+				},
+			],
+		},
+		{
+			"id": "pg_explain",
+			"level": "mid",
+			"title": "Đọc EXPLAIN (ANALYZE, BUFFERS) & 3 Thuật toán Join",
+			"steps": [
+				{
+					"tag": "Bản chất",
+					"heading": "Cost vs Actual Time & Buffers",
+					"body": "EXPLAIN chỉ là ước lượng; EXPLAIN (ANALYZE, BUFFERS) chạy thật và cho thấy actual rows vs estimated rows. Nếu estimated=10 mà actual=500.000 -> thống kê ANALYZE bị cũ dẫn tới chọn sai Join plan!",
+					"code": "EXPLAIN (ANALYZE, BUFFERS) SELECT * FROM orders WHERE user_id = 42;",
+					"takeaway": "So sánh estimated vs actual rows và xem Buffers shared hit/read để tìm I/O.",
+				},
+				{
+					"tag": "Thực tế",
+					"heading": "Nested Loop vs Hash Join vs Merge Join",
+					"body": "Nested Loop: tốt khi tập ngoài nhỏ + tập trong có index. Hash Join: tốt cho 2 bảng vừa/lớn join bằng dấu = (tốn work_mem). Merge Join: cực nhanh khi cả 2 đầu đã sort sẵn.",
+					"takeaway": "Nếu Hash Join tràn ra đĩa (Temp Read/Written), tăng work_mem cho session/query đó.",
+				},
+			],
+		},
+		{
+			"id": "pg_lock",
+			"level": "mid",
+			"title": "Isolation Levels, SELECT FOR UPDATE & SKIP LOCKED",
+			"steps": [
+				{
+					"tag": "Bản chất",
+					"heading": "Read Committed (mặc định) vs Repeatable Read vs Serializable",
+					"body": "Read Committed thấy dữ liệu đã commit mới nhất ở mỗi câu lệnh (dễ dính Lost Update nếu đọc-rồi-cộng ở app). Giải pháp: dùng UPDATE atomic (SET qty = qty - 1 WHERE qty > 0) hoặc SELECT ... FOR UPDATE.",
+					"code": "SELECT id FROM jobs WHERE status='NEW' ORDER BY id LIMIT 10 FOR UPDATE SKIP LOCKED;",
+					"takeaway": "SKIP LOCKED biến Postgres thành job queue an toàn không đụng lock giữa các worker.",
+				},
+				{
+					"tag": "Bẫy",
+					"heading": "Tránh Deadlock như thế nào?",
+					"body": "Deadlock xảy ra khi Tx1 khoá A chờ B, Tx2 khoá B chờ A. Cách phòng: mọi transaction phải khoá tài nguyên theo CÙNG MỘT THỨ TỰ (vd: sort id tăng dần trước khi UPDATE).",
+					"takeaway": "Khoá theo thứ tự ID cố định + giữ transaction ngắn nhất có thể.",
+				},
+			],
+		},
+		{
+			"id": "pg_scale",
+			"level": "adv",
+			"title": "Partitioning, Keyset Pagination & Streaming Replication",
+			"steps": [
+				{
+					"tag": "Nâng cao",
+					"heading": "Declarative Partitioning & Keyset Pagination",
+					"body": "OFFSET 1000000 buộc Postgres đọc và vứt 1 triệu dòng. Dùng Keyset (WHERE id < last_id LIMIT 20) giữ O(log N). Partitioning theo tháng giúp DROP PARTITION tức thì thay cho DELETE gây bloat.",
+					"code": "SELECT id, total FROM orders WHERE id < 95000 ORDER BY id DESC LIMIT 20;",
+					"takeaway": "Keyset pagination cho tốc độ hằng số; Partitioning giúp Partition Pruning & DROP nhanh.",
+				},
+				{
+					"tag": "Nâng cao",
+					"heading": "Async vs Sync Replication & Replication Lag",
+					"body": "Async Replication nhanh nhưng có thể mất vài ms WAL khi Primary chết. Sync Replication bảo toàn dữ liệu nhưng tăng latency ghi theo RTT mạng. Đọc ngay sau khi ghi (Read-your-own-writes) phải route về Primary.",
+					"takeaway": "Route write + critical read-after-write về Primary; report nặng đưa sang Read Replica.",
+				},
+			],
+		},
+		{
+			"id": "pg_sql_patterns",
+			"level": "mid",
+			"title": "Window Functions, CTE, UPSERT & Bẫy NULL (NOT IN)",
+			"steps": [
+				{
+					"tag": "Thực tế",
+					"heading": "Window Functions (ROW_NUMBER, RANK, LAG/LEAD) & CTE",
+					"body": "Window Function tính toán trên nhóm dòng (OVER PARTITION BY) mà KHÔNG gộp dòng như GROUP BY — cực hay dùng để lấy Top-N mỗi nhóm hoặc so sánh tháng này với tháng trước (LAG). Từ Postgres 12+, CTE không đệ quy được inline tự động trừ khi ghi `AS MATERIALIZED`.",
+					"code": "SELECT user_id, total, ROW_NUMBER() OVER (PARTITION BY user_id ORDER BY created_at DESC) AS rn FROM orders;",
+					"fact": "Phân biệt: ROW_NUMBER() ra 1,2,3,4; RANK() khi hoà ra 1,1,3; DENSE_RANK() ra 1,1,2.",
+					"takeaway": "Dùng ROW_NUMBER() + CTE hoặc LATERAL JOIN để lấy Top-N bản ghi mới nhất mỗi user cực sạch.",
+				},
+				{
+					"tag": "Bẫy",
+					"heading": "UPSERT (ON CONFLICT) & Bẫy chết người của NOT IN khi có NULL",
+					"body": "Nếu subquery trong `WHERE id NOT IN (SELECT user_id FROM banned)` chứa dù chỉ 1 giá trị NULL, toàn bộ câu `NOT IN` trả về **0 dòng** (vì `x != NULL` là UNKNOWN)! Hãy luôn dùng `NOT EXISTS` hoặc lọc `IS NOT NULL`. Dùng `INSERT ... ON CONFLICT (key) DO UPDATE` cho Upsert nguyên tử.",
+					"code": "INSERT INTO daily_stats (day, views) VALUES ('2026-12-10', 1)\nON CONFLICT (day) DO UPDATE SET views = daily_stats.views + 1;",
+					"fact": "Không dùng `NOT IN` với subquery nullable; `NOT EXISTS` vừa an toàn với NULL vừa tối ưu Anti-Join tốt hơn!",
+					"takeaway": "Luôn chọn NOT EXISTS thay NOT IN; dùng ON CONFLICT DO UPDATE (hoặc DO NOTHING) cho idempotency.",
+				},
+			],
+		},
+		{
+			"id": "pg_cdc_pitr",
+			"level": "adv",
+			"title": "PITR Backup, Logical Replication & Outbox Pattern (CDC)",
+			"steps": [
+				{
+					"tag": "Nâng cao",
+					"heading": "PITR (Point-in-Time Recovery) & Outbox Pattern",
+					"body": "pg_dump chỉ khôi phục tới đúng lúc dump. Để khôi phục về đúng giây trước khi lỡ tay `DELETE` nhầm production, dùng Base Backup + WAL Archiving (PITR). Với microservices, dùng Transactional Outbox (ghi event vào bảng outbox cùng transaction DB) + Debezium đọc Logical Replication WAL đẩy sang Kafka.",
+					"diagram": (
+						"┌─ DB Transaction ──────────────┐\n"
+						"│ 1. INSERT INTO orders ...     │\n"
+						"│ 2. INSERT INTO outbox_events  │\n"
+						"└──────────────┬────────────────┘\n"
+						"               ▼ (WAL Logical)\n"
+						"      [Debezium CDC] ──▶ [Kafka]"
+					),
+					"code": "pg_basebackup -D /backup/base -Fp -Xs -P\n-- recovery.signal: recovery_target_time = '2026-12-10 08:00:00'",
+					"takeaway": "PITR = pg_basebackup + WAL archive; Outbox + Debezium giải quyết bài toán Dual-Write.",
+				},
+			],
+		},
+	],
+	"shorts": [
+		{"id": "pgs1", "title": "MVCC", "core": "UPDATE tạo dòng mới (xmax/xmin), không khoá người đọc.", "analogy": "Giống Google Docs lưu bản nháp mới thay vì giật bút khỏi tay người đang đọc.", "one_liner": "Postgres dùng MVCC nên reader không block writer, nhưng cần Autovacuum dọn dead tuples."},
+		{"id": "pgs2", "title": "WAL (Write-Ahead Log)", "core": "Ghi log tuần tự trước khi sửa page 8KB ngẫu nhiên.", "analogy": "Ghi nhanh vào sổ tay ở quầy thu ngân trước khi sắp xếp hàng vào kho.", "one_liner": "WAL biến random I/O thành sequential I/O và đảm bảo crash recovery."},
+		{"id": "pgs3", "title": "PgBouncer Transaction Mode", "core": "Mượn backend connection chỉ trong 1 transaction rồi trả về pool.", "analogy": "Nhiều khách dùng chung 20 bàn ăn theo lượt thay vì mỗi khách giữ 1 bàn cả ngày.", "one_liner": "Process-per-connection tốn RAM nên production luôn đặt PgBouncer ở transaction pooling."},
+		{"id": "pgs4", "title": "Covering Index (INCLUDE)", "core": "Kèm thêm cột trả về ngay trong lá B-Tree để Index-Only Scan.", "analogy": "Mục lục sách ghi luôn số điện thoại nên không cần lật tới trang nội dung.", "one_liner": "Dùng INCLUDE để đạt Index-Only Scan, bỏ qua bước đọc Heap."},
+		{"id": "pgs5", "title": "SKIP LOCKED", "core": "Worker lấy các dòng chưa bị khoá, bỏ qua dòng worker khác đang giữ.", "analogy": "Nhiều nhân viên bốc đơn trên băng chuyền: ai thấy đơn trống thì lấy, không đứng chờ.", "one_liner": "SELECT FOR UPDATE SKIP LOCKED xử lý job queue trên Postgres không bị lock contention."},
+		{"id": "pgs6", "title": "Keyset vs OFFSET", "core": "OFFSET N vẫn quét đủ N dòng rồi bỏ; Keyset nhảy thẳng bằng Index.", "analogy": "Lật từng trang 1..1000 vs mở thẳng chương có đánh dấu trang.", "one_liner": "Trang sâu dùng WHERE (created_at, id) < (...) để tránh O(N) scan."},
+	],
+	"twists": [
+		{
+			"scenario": "Sau khi xoá 10 triệu dòng cũ bằng DELETE, query SELECT đơn giản vẫn chậm gấp 5 lần và kích thước bảng trên ổ đĩa không giảm!",
+			"options": [
+				"Dead tuples gây Table Bloat; chạy VACUUM (hoặc pg_repack) và cân nhắc Partitioning để DROP theo tháng",
+				"Khởi động lại Postgres để xoá cache RAM là tự hết",
+				"Tăng max_connections lên 2000 để chạy song song nhanh hơn",
+				"Đổi toàn bộ cột sang TEXT để giảm ép kiểu",
+			],
+			"answer": 0,
+			"why": "DELETE chỉ đánh dấu xmax chứ không trả dung lượng cho OS ngay; nếu lượng dead tuple lớn, index/heap bị loãng (bloat).",
+			"interview_say": "Do MVCC để lại dead tuples gây bloat; ngắn hạn chạy VACUUM/pg_repack, dài hạn dùng Range Partitioning để DROP PARTITION tức thì.",
+		},
+		{
+			"scenario": "Đột ngột CPU DB bình thường nhưng toàn bộ API báo lỗi 'sorry, too many clients already' khi traffic tăng vọt.",
+			"options": [
+				"Chạm trần max_connections do app mở connection trực tiếp; đặt PgBouncer Transaction Pooling",
+				"Thiếu index B-Tree trên bảng users",
+				"Autovacuum đang chạy chiếm hết kết nối",
+				"Ổ đĩa bị đầy WAL log",
+			],
+			"answer": 0,
+			"why": "Mỗi pod/container mở pool riêng vượt quá max_connections của Postgres; PgBouncer gom hàng nghìn client vào vài chục backend process.",
+			"interview_say": "Dùng PgBouncer transaction pooling để multiplex kết nối và giới hạn pool mỗi service.",
+		},
+		{
+			"scenario": "User vừa cập nhật avatar xong (POST /profile) nhưng F5 trang lại thấy ảnh cũ trong 1 giây đầu.",
+			"options": [
+				"Read Replica Replication Lag; cần route read-after-write về Primary hoặc dùng session pinning",
+				"WAL chưa flush xuống ổ đĩa nên mất dữ liệu",
+				"B-Tree index bị hỏng cần REINDEX",
+				"Deadlock xảy ra giữa SELECT và UPDATE",
+			],
+			"answer": 0,
+			"why": "Ghi vào Primary nhưng lệnh GET kế tiếp đọc từ Async Read Replica chưa kịp replay WAL.",
+			"interview_say": "Áp dụng read-your-own-writes: các request ngay sau mutation trong N giây đọc từ Primary.",
+		},
+		{
+			"scenario": "EXPLAIN ANALYZE cho thấy ước lượng rows=5 nhưng actual rows=800.000 nên Postgres chọn Nested Loop chạy mất 12 giây.",
+			"options": [
+				"Thống kê pg_statistic bị cũ; chạy ANALYZE (và kiểm tra correlation giữa 2 cột bằng CREATE STATISTICS)",
+				"Đổi Nested Loop bằng cách tắt toàn bộ Index",
+				"Tăng max_connections lên gấp đôi",
+				"Chuyển sang Read Uncommitted",
+			],
+			"answer": 0,
+			"why": "Planner dựa vào pg_statistic; sai lệch số dòng làm chọn nhầm Nested Loop thay vì Hash Join.",
+			"interview_say": "Chạy ANALYZE cập nhật histogram, hoặc tạo Extended Statistics nếu 2 cột phụ thuộc nhau.",
+		},
+	],
+	"deeps": [
+		{
+			"id": "pgd1",
+			"title": "Case Study: Tối ưu truy vấn chậm từ 4.2s xuống 8ms bằng EXPLAIN (ANALYZE, BUFFERS)",
+			"sections": [
+				("1. Triệu chứng", "Endpoint lấy 20 đơn hàng mới nhất của user_id=42 có status='PAID' tốn 4.2s khi bảng orders đạt 30 triệu dòng."),
+				("2. Đọc EXPLAIN", "Thấy Seq Scan trên orders (Buffers: shared read=180.000) và Sort Method: external merge Disk vì WHERE có status='PAID' nhưng index chỉ có trên (created_at)."),
+				("3. Xử lý chuẩn", "Tạo Partial Composite Index: WHERE status='PAID' trên (user_id, created_at DESC) INCLUDE (total_amount), đồng thời đổi OFFSET sang Keyset pagination."),
+				("4. Kết quả", "Chuyển thành Index Only Scan, Buffers hit=4, latency giảm từ 4.200ms xuống ~6ms."),
+			],
+			"code": "CREATE INDEX CONCURRENTLY idx_orders_user_paid\nON orders (user_id, created_at DESC) INCLUDE (total_amount)\nWHERE status = 'PAID';",
+			"qa_q": "Tại sao phải thêm CONCURRENTLY khi tạo index trên production?",
+			"qa_a": "Vì CREATE INDEX thường sẽ giữ ShareLock chặn toàn bộ INSERT/UPDATE/DELETE trên bảng; CONCURRENTLY cho phép ghi bình thường trong lúc dựng index.",
+		},
+		{
+			"id": "pgd2",
+			"title": "Case Study: Thiết kế trừ tồn kho Flash Sale không âm & không Deadlock",
+			"sections": [
+				("1. Sai lầm phổ biến", "App đọc SELECT stock FROM items -> kiểm tra >= qty -> UPDATE stock = stock - qty. Dưới Read Committed, 2 request đọc cùng lúc gây Race Condition bán âm kho."),
+				("2. Cách 1 (Atomic UPDATE)", "Dùng 1 câu SQL nguyên tử kiểm tra điều kiện ngay trong WHERE: UPDATE items SET stock = stock - $1 WHERE id = $2 AND stock >= $1 RETURNING stock."),
+				("3. Cách 2 (Nhiều sản phẩm trong giỏ)", "Khi 1 đơn trừ nhiều SKU, sort danh sách sku_id tăng dần trước khi SELECT ... FOR UPDATE để loại bỏ hoàn toàn vòng tròn chờ Deadlock."),
+			],
+			"code": "UPDATE inventory SET qty = qty - 1 WHERE sku_id = $1 AND qty >= 1 RETURNING qty;",
+			"qa_q": "Có cần nâng isolation lên Serializable cho Flash Sale không?",
+			"qa_a": "Thường không nên vì tỷ lệ retry serialization failure rất cao dưới tải lớn; Atomic UPDATE hoặc Pessimistic Lock theo thứ tự ID cho throughput ổn định hơn.",
+		},
+	],
+	"quizzes": [
+		{"id": "pgq1", "q": "Trong MVCC của Postgres, điều gì xảy ra khi 1 câu lệnh UPDATE chạy?", "options": ["Đánh dấu xmax dòng cũ và chèn phiên bản dòng mới", "Ghi đè trực tiếp lên vùng nhớ cũ và khoá toàn bảng", "Chỉ ghi vào RAM, không ghi WAL", "Xoá ngay dòng cũ khỏi file trên đĩa"], "answer": 0, "explain": "Postgres không ghi đè tại chỗ; phiên bản cũ trở thành dead tuple chờ Autovacuum dọn."},
+		{"id": "pgq2", "q": "Khi muốn Index-Only Scan không cần chạm vào Heap table, nên dùng gì?", "options": ["Covering Index với từ khoá INCLUDE (...)", "Tăng max_connections", "Dùng OFFSET thay cho WHERE", "Dùng HASH index cho mọi cột"], "answer": 0, "explain": "INCLUDE lưu thêm cột phụ ngay trong leaf node của B-Tree giúp trả kết quả trực tiếp từ Index."},
+		{"id": "pgq3", "q": "Loại Index nào phù hợp nhất cho truy vấn JSONB (@>) hoặc Array trong Postgres?", "options": ["GIN", "BRIN", "Hash", "B-Tree mặc định"], "answer": 0, "explain": "GIN (Generalized Inverted Index) lập chỉ mục từng key/element bên trong JSONB hoặc Array."},
+		{"id": "pgq4", "q": "Tại sao lệnh CREATE INDEX trên bảng production đang chạy lại rất nguy hiểm nếu thiếu CONCURRENTLY?", "options": ["Chặn mọi thao tác ghi INSERT/UPDATE/DELETE suốt thời gian tạo index", "Tự động xoá dữ liệu cũ hơn 30 ngày", "Làm tắt Autovacuum vĩnh viễn", "Chuyển toàn bộ bảng sang Unlogged"], "answer": 0, "explain": "CREATE INDEX mặc định giữ ShareLock, chặn mọi writer cho đến khi dựng xong index."},
+		{"id": "pgq5", "q": "Để xây dựng Worker Queue trên Postgres mà các worker không giành giật cùng 1 row, dùng cú pháp nào?", "options": ["FOR UPDATE SKIP LOCKED", "READ UNCOMMITTED", "VACUUM FULL", "ORDER BY RANDOM()"], "answer": 0, "explain": "SKIP LOCKED bỏ qua các dòng đang bị transaction khác giữ lock."},
+		{"id": "pgq6", "q": "Vì sao không nên lạm dụng OFFSET 500000 cho phân trang sâu?", "options": ["Postgres vẫn phải quét và đếm đủ 500.000 dòng trước khi bỏ đi", "OFFSET chỉ hoạt động với JSONB", "OFFSET tự khoá bảng ở mức AccessExclusive", "OFFSET bỏ qua câu lệnh ORDER BY"], "answer": 0, "explain": "Keyset pagination (WHERE id < last_id LIMIT 20) nhảy thẳng qua B-Tree trong O(log N)."},
+		{"id": "pgq7", "q": "Điều gì xảy ra nếu `SELECT * FROM users WHERE id NOT IN (SELECT owner_id FROM tasks)` khi `tasks.owner_id` có 1 giá trị NULL?", "options": ["Trả về 0 dòng (tập rỗng)", "Bỏ qua NULL và trả về bình thường", "Báo lỗi syntax SQL", "Trả về toàn bộ bảng users"], "answer": 0, "explain": "Trong logic 3 giá trị SQL, so sánh với NULL ra UNKNOWN nên toàn bộ điều kiện NOT IN thành false/unknown. Hãy dùng NOT EXISTS."},
+		{"id": "pgq8", "q": "Để tránh lỗi Dual-Write giữa Postgres và Kafka khi tạo đơn hàng, pattern chuẩn nhất là gì?", "options": ["Transactional Outbox (ghi bảng outbox cùng DB tx) + CDC/Debezium", "Gọi Kafka producer trước rồi mới BEGIN TRANSACTION", "Dùng cron quét toàn bảng mỗi giây", "Tắt WAL trên Postgres"], "answer": 0, "explain": "Ghi cùng 1 DB transaction đảm bảo atomicity; Debezium đọc Logical WAL đẩy sang Kafka an toàn."},
+	],
+	"interviews": [
+		{
+			"q": "Khi một câu query trên Postgres đột nhiên chậm hẳn trên production, quy trình điều tra của bạn là gì?",
+			"rubric": [
+				("Kiểm tra query đang chạy / lock", ["pg_stat_activity", "lock", "blocking", "idle in transaction"]),
+				("Chạy EXPLAIN (ANALYZE, BUFFERS)", ["explain", "analyze", "buffers", "seq scan", "estimated", "actual"]),
+				("Kiểm tra bloat / vacuum / index", ["vacuum", "bloat", "analyze", "index", "concurrently"]),
+			],
+			"model_answer": "1) Kiểm tra pg_stat_activity xem có lock blocking hoặc transaction treo (idle in transaction) không. 2) Chạy EXPLAIN (ANALYZE, BUFFERS) so sánh estimated vs actual rows và xem có Seq Scan hay temp disk sort. 3) Kiểm tra bloat/Autovacuum và bổ sung Index (CONCURRENTLY) hoặc chỉnh work_mem / query sargable.",
+		},
+		{
+			"q": "Giải thích MVCC trong Postgres và tại sao cần Autovacuum?",
+			"rubric": [
+				("Phiên bản dòng xmin/xmax", ["xmin", "xmax", "version", "phiên bản", "append", "mới"]),
+				("Reader không chặn Writer", ["reader", "writer", "block", "chặn", "chọn"]),
+				("Dọn dead tuple / chống bloat & wraparound", ["dead tuple", "bloat", "wraparound", "xid", "vacuum"]),
+			],
+			"model_answer": "MVCC giữ nhiều phiên bản của cùng 1 dòng qua xmin/xmax: UPDATE đánh dấu xmax bản cũ và tạo bản mới, nhờ đó SELECT không chặn writer và ngược lại. Tuy nhiên bản cũ trở thành dead tuple nên cần Autovacuum dọn dẹp để tránh Table Bloat và Transaction ID wraparound.",
+		},
+	],
+	"facts": [
+		{"kind": "FACT", "title": "COUNT(*) chậm hơn bạn nghĩ", "body": "Do MVCC, Postgres không lưu tổng số dòng toàn cục mà phải đếm những dòng nhìn thấy được trong transaction hiện tại -> COUNT(*) trên bảng lớn tốn Seq/Index-Only Scan.", "tip": "Nếu chỉ cần số gần đúng (vd: dashboard), đọc reltuples từ pg_class cực nhanh (~0ms)!"},
+		{"kind": "FACT", "title": "JSONB nhanh hơn JSON thường", "body": "JSON lưu nguyên văn text và phải parse lại mỗi lần query; JSONB lưu dạng nhị phân đã parse và hỗ trợ index GIN cực nhanh.", "tip": "Luôn chọn JSONB trừ khi bắt buộc phải giữ nguyên thứ tự key và khoảng trắng gốc."},
+		{"kind": "TIP", "title": "Đặt statement_timeout & lock_timeout", "body": "Một lệnh ALTER TABLE ADD COLUMN bình thường chỉ mất 1ms, nhưng nếu phải xếp hàng chờ 1 SELECT chạy chậm thì nó sẽ giữ AccessExclusiveLock chặn toàn bộ app phía sau!", "tip": "Luôn chạy SET lock_timeout = '3s' trước khi migrate schema trên production."},
+		{"kind": "FACT", "title": "TOAST tự nén dữ liệu lớn > 2KB", "body": "Mỗi page Postgres mặc định 8KB. Nếu 1 cột text/jsonb vượt ~2KB, TOAST tự nén và đẩy sang bảng phụ out-of-line nên SELECT không đụng tới cột đó sẽ rất nhanh.", "tip": "Chỉ SELECT đúng cột cần dùng, tránh SELECT * kéo theo dữ liệu TOAST nặng."},
+		{"kind": "TIP", "title": "UUIDv4 gây phân mảnh B-Tree Index", "body": "UUIDv4 ngẫu nhiên làm mỗi INSERT nhảy lung tung khắp B-Tree -> cache miss liên tục. UUIDv7 (có timestamp ở đầu) giữ thứ tự chèn tuần tự như BIGINT.", "tip": "Nếu dùng UUID làm PK trên Postgres, hãy ưu tiên UUIDv7 (hoặc uuidv7() từ Postgres 17/18)."},
+		{"kind": "FACT", "title": "VACUUM FULL khoá toàn bảng", "body": "VACUUM thường chạy nền không khoá app, nhưng chỉ tái sử dụng chỗ trống nội bộ. VACUUM FULL viết lại toàn bộ bảng để trả dung lượng cho OS nhưng giữ AccessExclusiveLock.", "tip": "Trên production muốn thu hồi dung lượng đĩa mà không downtime, hãy dùng pg_repack."},
+	],
+}

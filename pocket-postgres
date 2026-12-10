@@ -1,0 +1,20 @@
+#!/usr/bin/python3
+import os
+import sys
+
+for d in (
+	os.path.dirname(os.path.realpath(__file__)),
+	"/Users/blockbase/workspace/pocket-techkit",
+	"/usr/local/lib/pocket-techkit",
+	"/usr/local/lib/pocket-postgres",
+):
+	if os.path.exists(os.path.join(d, "tech_learn.py")) and d not in sys.path:
+		sys.path.insert(0, d)
+	if os.path.exists(os.path.join(d, "pg_data.py")) and d not in sys.path:
+		sys.path.insert(0, d)
+
+from pg_data import SPEC  # noqa: E402
+from tech_learn import run_app  # noqa: E402
+
+if __name__ == "__main__":
+	run_app(SPEC)
