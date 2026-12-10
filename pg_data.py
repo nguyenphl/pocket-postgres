@@ -199,7 +199,51 @@ SPEC = {
 						"      [Debezium CDC] ──▶ [Kafka]"
 					),
 					"code": "pg_basebackup -D /backup/base -Fp -Xs -P\n-- recovery.signal: recovery_target_time = '2026-12-10 08:00:00'",
+					"fact": "Transactional Outbox + Logical Replication WAL đảm bảo KHÔNG BAO GIỜ bị lệch dữ liệu giữa DB và Kafka (Dual-Write problem).",
 					"takeaway": "PITR = pg_basebackup + WAL archive; Outbox + Debezium giải quyết bài toán Dual-Write.",
+				},
+			],
+		},
+		{
+			"id": "pg_senior_mig",
+			"level": "adv",
+			"title": "[Senior] Zero-Downtime Migration (Expand & Contract) & pg_stat_statements",
+			"steps": [
+				{
+					"tag": "Thực chiến",
+					"heading": "Thêm NOT NULL / Foreign Key trên bảng 100 triệu dòng không Lock",
+					"body": "Lệnh `ALTER TABLE ... ADD CONSTRAINT ... CHECK (col IS NOT NULL)` mặc định quét toàn bảng dưới `AccessExclusiveLock` -> sập toàn bộ API! Trick chuẩn Senior: thêm constraint với **`NOT VALID`** (chỉ giữ lock vài ms cho metadata, áp dụng cho dòng mới ngay), sau đó chạy **`VALIDATE CONSTRAINT`** (chỉ giữ `ShareUpdateExclusiveLock`, đọc/ghi production vẫn chạy bình thường!).",
+					"diagram": (
+						"1) ADD CONSTRAINT chk NOT VALID   (Lock ~2ms!)\n"
+						"2) Backfill batch 5.000 rows     (0 downtime)\n"
+						"3) VALIDATE CONSTRAINT chk       (Đọc/Ghi vẫn chạy!)"
+					),
+					"code": "ALTER TABLE orders ADD CONSTRAINT chk_total_nn CHECK (total IS NOT NULL) NOT VALID;\n-- Sau khi backfill theo batch:\nALTER TABLE orders VALIDATE CONSTRAINT chk_total_nn;",
+					"fact": "Trick: Khi đổi tên cột (Expand & Contract), đừng dùng RENAME COLUMN trực tiếp (làm code cũ chết ngay lúc rolling deploy). Hãy thêm cột mới -> Trigger/App ghi song song 2 cột -> Backfill -> Chuyển app đọc cột mới -> Xoá cột cũ.",
+					"takeaway": "Luôn dùng NOT VALID + VALIDATE CONSTRAINT và Expand-Contract để migration 0-downtime.",
+				},
+				{
+					"tag": "Debug Prod",
+					"heading": "Soi pg_stat_statements, Index thừa & Cây Blocking Lock",
+					"body": "Senior không đoán mò: bật `pg_stat_statements` để tìm top query tốn `total_exec_time` & `shared_blks_read`. Kiểm tra `pg_stat_user_indexes` tìm các index có `idx_scan = 0` nhưng tốn MB -> xoá bỏ để tăng tốc INSERT/UPDATE!",
+					"code": "SELECT query, calls, round(mean_exec_time::numeric,2) AS ms, shared_blks_read\nFROM pg_stat_statements ORDER BY total_exec_time DESC LIMIT 10;\n-- Tìm Index thừa: SELECT indexrelname, idx_scan FROM pg_stat_user_indexes WHERE idx_scan = 0;",
+					"fact": "Mỗi Index thừa trên bảng ghi nhiều làm chậm INSERT/UPDATE và ngăn HOT (Heap-Only Tuple) optimization của Postgres!",
+					"takeaway": "Trade-off: Index tăng tốc đọc nhưng trả giá bằng tốc độ ghi + chặn HOT update.",
+				},
+			],
+		},
+		{
+			"id": "pg_senior_ha",
+			"level": "adv",
+			"title": "[Senior] Multi-Tenancy (RLS vs Schema) & Patroni HA",
+			"steps": [
+				{
+					"tag": "Kiến trúc",
+					"heading": "Shared DB + Row-Level Security (RLS) vs Schema-per-tenant",
+					"body": "Schema-per-tenant dễ backup từng khách nhưng >1.000 tenant sẽ làm phình catalog Postgres và PgBouncer/migration cực chậm. Shared Table + `tenant_id` + RLS (`CREATE POLICY`) scale tới hàng trăm nghìn tenant nhưng phải đánh index `(tenant_id, ...)` và test kỹ tránh rò rỉ dữ liệu.",
+					"code": "ALTER TABLE invoices ENABLE ROW LEVEL SECURITY;\nCREATE POLICY p_tenant ON invoices USING (tenant_id = current_setting('app.tenant_id')::uuid);",
+					"fact": "Bẫy Senior: User có quyền BYPASSRLS hoặc table owner mặc định vượt qua RLS trừ khi thêm `FORCE ROW LEVEL SECURITY`!",
+					"takeaway": "Dùng Shared Table + RLS + FORCE ROW LEVEL SECURITY cho SaaS nhiều tenant; chú ý PgBouncer transaction mode phải set `SET LOCAL app.tenant_id` trong transaction.",
 				},
 			],
 		},
@@ -211,6 +255,8 @@ SPEC = {
 		{"id": "pgs4", "title": "Covering Index (INCLUDE)", "core": "Kèm thêm cột trả về ngay trong lá B-Tree để Index-Only Scan.", "analogy": "Mục lục sách ghi luôn số điện thoại nên không cần lật tới trang nội dung.", "one_liner": "Dùng INCLUDE để đạt Index-Only Scan, bỏ qua bước đọc Heap."},
 		{"id": "pgs5", "title": "SKIP LOCKED", "core": "Worker lấy các dòng chưa bị khoá, bỏ qua dòng worker khác đang giữ.", "analogy": "Nhiều nhân viên bốc đơn trên băng chuyền: ai thấy đơn trống thì lấy, không đứng chờ.", "one_liner": "SELECT FOR UPDATE SKIP LOCKED xử lý job queue trên Postgres không bị lock contention."},
 		{"id": "pgs6", "title": "Keyset vs OFFSET", "core": "OFFSET N vẫn quét đủ N dòng rồi bỏ; Keyset nhảy thẳng bằng Index.", "analogy": "Lật từng trang 1..1000 vs mở thẳng chương có đánh dấu trang.", "one_liner": "Trang sâu dùng WHERE (created_at, id) < (...) để tránh O(N) scan."},
+		{"id": "pgs7", "title": "NOT VALID + VALIDATE", "core": "Thêm constraint NOT VALID chỉ khoá metadata ~2ms, rồi VALIDATE không chặn đọc/ghi.", "analogy": "Dán biển 'kiểm tra xe mới vào cổng' ngay lập tức rồi mới đi rà xe đang đỗ trong bãi.", "one_liner": "Không bao giờ ADD CHECK/FK trực tiếp trên bảng lớn production; luôn đi 2 bước NOT VALID -> VALIDATE."},
+		{"id": "pgs8", "title": "HOT Update (Heap-Only Tuple)", "core": "Nếu UPDATE không sửa cột nằm trong Index và còn chỗ trong page, Postgres khỏi cần cập nhật Index!", "analogy": "Đổi nội dung trang sách nhưng số trang không đổi nên khỏi sửa Mục lục.", "one_liner": "Giảm Index thừa giúp kích hoạt HOT update, tăng mạnh throughput ghi."},
 	],
 	"twists": [
 		{
@@ -261,6 +307,18 @@ SPEC = {
 			"why": "Planner dựa vào pg_statistic; sai lệch số dòng làm chọn nhầm Nested Loop thay vì Hash Join.",
 			"interview_say": "Chạy ANALYZE cập nhật histogram, hoặc tạo Extended Statistics nếu 2 cột phụ thuộc nhau.",
 		},
+		{
+			"scenario": "Bạn chạy ALTER TABLE orders ADD CONSTRAINT fk_user FOREIGN KEY (user_id) REFERENCES users(id) trên bảng 80 triệu dòng giờ cao điểm -> toàn bộ checkout đứng hình!",
+			"options": [
+				"Cancel lệnh ngay, thêm NOT VALID (lock vài ms) rồi chạy VALIDATE CONSTRAINT (không chặn INSERT/UPDATE)",
+				"Tăng work_mem lên 4GB để validate nhanh hơn",
+				"Chạy VACUUM FULL trước khi thêm FK",
+				"Tắt WAL để giảm thời gian khoá bảng",
+			],
+			"answer": 0,
+			"why": "ADD CONSTRAINT mặc định giữ ShareRowExclusive/AccessExclusive quét toàn bảng; NOT VALID + VALIDATE tách pha kiểm tra dữ liệu cũ ra khỏi lock ghi.",
+			"interview_say": "Với Senior migration 0-downtime, mọi CHECK/FK constraint trên bảng lớn phải đi qua NOT VALID + VALIDATE CONSTRAINT kèm lock_timeout.",
+		},
 	],
 	"deeps": [
 		{
@@ -298,6 +356,7 @@ SPEC = {
 		{"id": "pgq6", "q": "Vì sao không nên lạm dụng OFFSET 500000 cho phân trang sâu?", "options": ["Postgres vẫn phải quét và đếm đủ 500.000 dòng trước khi bỏ đi", "OFFSET chỉ hoạt động với JSONB", "OFFSET tự khoá bảng ở mức AccessExclusive", "OFFSET bỏ qua câu lệnh ORDER BY"], "answer": 0, "explain": "Keyset pagination (WHERE id < last_id LIMIT 20) nhảy thẳng qua B-Tree trong O(log N)."},
 		{"id": "pgq7", "q": "Điều gì xảy ra nếu `SELECT * FROM users WHERE id NOT IN (SELECT owner_id FROM tasks)` khi `tasks.owner_id` có 1 giá trị NULL?", "options": ["Trả về 0 dòng (tập rỗng)", "Bỏ qua NULL và trả về bình thường", "Báo lỗi syntax SQL", "Trả về toàn bộ bảng users"], "answer": 0, "explain": "Trong logic 3 giá trị SQL, so sánh với NULL ra UNKNOWN nên toàn bộ điều kiện NOT IN thành false/unknown. Hãy dùng NOT EXISTS."},
 		{"id": "pgq8", "q": "Để tránh lỗi Dual-Write giữa Postgres và Kafka khi tạo đơn hàng, pattern chuẩn nhất là gì?", "options": ["Transactional Outbox (ghi bảng outbox cùng DB tx) + CDC/Debezium", "Gọi Kafka producer trước rồi mới BEGIN TRANSACTION", "Dùng cron quét toàn bảng mỗi giây", "Tắt WAL trên Postgres"], "answer": 0, "explain": "Ghi cùng 1 DB transaction đảm bảo atomicity; Debezium đọc Logical WAL đẩy sang Kafka an toàn."},
+		{"id": "pgq9", "q": "Cách thêm CHECK/FOREIGN KEY constraint trên bảng 100 triệu dòng đang chạy production mà không chặn ghi?", "options": ["ADD CONSTRAINT ... NOT VALID rồi chạy VALIDATE CONSTRAINT", "Chạy thẳng ALTER TABLE ADD CONSTRAINT trong giờ cao điểm", "Dùng VACUUM FULL trước rồi ADD CONSTRAINT", "Đổi isolation level sang Read Uncommitted"], "answer": 0, "explain": "NOT VALID chỉ khoá metadata tích tắc; VALIDATE CONSTRAINT chỉ dùng ShareUpdateExclusiveLock cho phép đọc/ghi bình thường."},
 	],
 	"interviews": [
 		{
@@ -318,6 +377,15 @@ SPEC = {
 			],
 			"model_answer": "MVCC giữ nhiều phiên bản của cùng 1 dòng qua xmin/xmax: UPDATE đánh dấu xmax bản cũ và tạo bản mới, nhờ đó SELECT không chặn writer và ngược lại. Tuy nhiên bản cũ trở thành dead tuple nên cần Autovacuum dọn dẹp để tránh Table Bloat và Transaction ID wraparound.",
 		},
+		{
+			"q": "Bạn cần đổi tên cột hoặc thêm cột NOT NULL trên bảng 100 triệu dòng đang chạy rolling deploy không downtime — làm từng bước thế nào?",
+			"rubric": [
+				("Expand & Contract (thêm cột mới, dual-write)", ["expand", "contract", "dual", "song song", "cột mới", "backfill"]),
+				("NOT VALID + VALIDATE CONSTRAINT + lock_timeout", ["not valid", "validate", "lock_timeout"]),
+				("Tạo index CONCURRENTLY", ["concurrently", "batch"]),
+			],
+			"model_answer": "Áp dụng Expand & Contract: 1) Đặt lock_timeout, thêm cột mới (nullable) + tạo index CONCURRENTLY. 2) Deploy code ghi song song 2 cột (hoặc trigger), backfill dữ liệu cũ theo batch nhỏ. 3) Thêm CHECK (col IS NOT NULL) NOT VALID rồi VALIDATE CONSTRAINT. 4) Chuyển code đọc cột mới và xoá cột cũ ở release sau.",
+		},
 	],
 	"facts": [
 		{"kind": "FACT", "title": "COUNT(*) chậm hơn bạn nghĩ", "body": "Do MVCC, Postgres không lưu tổng số dòng toàn cục mà phải đếm những dòng nhìn thấy được trong transaction hiện tại -> COUNT(*) trên bảng lớn tốn Seq/Index-Only Scan.", "tip": "Nếu chỉ cần số gần đúng (vd: dashboard), đọc reltuples từ pg_class cực nhanh (~0ms)!"},
@@ -326,5 +394,7 @@ SPEC = {
 		{"kind": "FACT", "title": "TOAST tự nén dữ liệu lớn > 2KB", "body": "Mỗi page Postgres mặc định 8KB. Nếu 1 cột text/jsonb vượt ~2KB, TOAST tự nén và đẩy sang bảng phụ out-of-line nên SELECT không đụng tới cột đó sẽ rất nhanh.", "tip": "Chỉ SELECT đúng cột cần dùng, tránh SELECT * kéo theo dữ liệu TOAST nặng."},
 		{"kind": "TIP", "title": "UUIDv4 gây phân mảnh B-Tree Index", "body": "UUIDv4 ngẫu nhiên làm mỗi INSERT nhảy lung tung khắp B-Tree -> cache miss liên tục. UUIDv7 (có timestamp ở đầu) giữ thứ tự chèn tuần tự như BIGINT.", "tip": "Nếu dùng UUID làm PK trên Postgres, hãy ưu tiên UUIDv7 (hoặc uuidv7() từ Postgres 17/18)."},
 		{"kind": "FACT", "title": "VACUUM FULL khoá toàn bảng", "body": "VACUUM thường chạy nền không khoá app, nhưng chỉ tái sử dụng chỗ trống nội bộ. VACUUM FULL viết lại toàn bộ bảng để trả dung lượng cho OS nhưng giữ AccessExclusiveLock.", "tip": "Trên production muốn thu hồi dung lượng đĩa mà không downtime, hãy dùng pg_repack."},
+		{"kind": "TIP", "title": "Trick fillfactor=80 cho bảng UPDATE nhiều", "body": "Nếu bảng hay UPDATE các cột không nằm trong Index, đặt `WITH (fillfactor = 80)` để chừa sẵn 20% trống trong mỗi page 8KB -> Postgres cập nhật ngay trong cùng page (HOT Update) cực nhanh và ít bloat!", "tip": "Kết hợp giảm Index thừa để tối đa hoá tỷ lệ HOT Update (`n_tup_hot_upd` trong `pg_stat_user_tables`)."},
+		{"kind": "FACT", "title": "synchronous_commit = local vs on vs remote_apply", "body": "Nếu set `synchronous_commit = off` cho log không quan trọng, throughput ghi tăng gấp 3–5 lần (vì không chờ fsync WAL) và nếu crash chỉ mất tối đa ~0.6s gần nhất chứ KHÔNG làm hỏng DB!", "tip": "Có thể set `SET LOCAL synchronous_commit = off` ngay trong 1 transaction ghi audit/telemetry không quá nhạy cảm."},
 	],
 }
