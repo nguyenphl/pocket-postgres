@@ -247,6 +247,78 @@ SPEC = {
 				},
 			],
 		},
+		{
+			"id": "pg_vs_mysql",
+			"level": "basic",
+			"title": "PostgreSQL vs MySQL (InnoDB) & Phân quyền Role/pg_hba",
+			"steps": [
+				{
+					"tag": "Bản chất",
+					"heading": "Heap Table (Postgres) vs Clustered Index (MySQL InnoDB)",
+					"body": "MySQL InnoDB lưu toàn bộ dữ liệu nằm ngay trong lá của Primary Key B-Tree (Clustered Index) — nên PK to làm mọi Secondary Index phình theo. Postgres lưu dữ liệu ở Heap Table tách riêng, mọi Index (kể cả PK) đều trỏ tới `ctid` vật lý; UPDATE trong InnoDB sửa tại chỗ và đẩy bản cũ sang Undo Log, còn Postgres tạo tuple mới trên Heap.",
+					"diagram": (
+						"MySQL InnoDB: [PK B-Tree] chứa luôn Row Data\n"
+						"Postgres:     [PK B-Tree] ──ctid──▶ [Heap Table]\n"
+						"              [Idx 2    ] ──ctid──┘"
+					),
+					"fact": "Trong Postgres, dùng `UUID` làm PK không làm phình Secondary Index như MySQL InnoDB (dù vẫn nên dùng UUIDv7 để tránh phân mảnh B-Tree PK).",
+					"takeaway": "So sánh PV: Heap+ctid vs Clustered Index; Append-only MVCC vs Undo Log; Process vs Thread-per-conn.",
+				},
+				{
+					"tag": "Bảo mật",
+					"heading": "Role, Schema & pg_hba.conf (scram-sha-256)",
+					"body": "Postgres gộp User và Group thành `ROLE` (User chỉ là Role có quyền `LOGIN`). File `pg_hba.conf` kiểm soát ai được nối từ IP nào, DB nào, và xác thực kiểu gì (`scram-sha-256` bảo mật hơn `md5`). Luôn tạo role riêng cho app chỉ có quyền SELECT/INSERT/UPDATE/DELETE thay vì dùng superuser `postgres`.",
+					"code": "CREATE ROLE app_user WITH LOGIN PASSWORD '...';\nGRANT SELECT, INSERT, UPDATE ON ALL TABLES IN SCHEMA public TO app_user;",
+					"fact": "Từ PostgreSQL 15+, quyền `CREATE` mặc định trên schema `public` đã bị thu hồi khỏi role `PUBLIC` để tăng bảo mật!",
+					"takeaway": "Luôn áp dụng least-privilege (không chạy app bằng superuser) và dùng scram-sha-256 trong pg_hba.conf.",
+				},
+			],
+		},
+		{
+			"id": "pg_types_range",
+			"level": "mid",
+			"title": "TEXT vs VARCHAR, ENUM Trap & Range Types (Chống trùng lịch)",
+			"steps": [
+				{
+					"tag": "Bẫy",
+					"heading": "TEXT vs VARCHAR(n) vs CHAR(n) & Bẫy ENUM",
+					"body": "Trong Postgres, `TEXT`, `VARCHAR` và `VARCHAR(n)` dùng CHUNG cấu trúc lưu trữ bên dưới -> **hiệu năng đọc/ghi bằng nhau 100%** (chỉ khác rule kiểm tra độ dài). Tránh `CHAR(n)` vì độn khoảng trắng thừa. Cẩn thận `ENUM`: thêm giá trị được nhưng **không thể xoá/đổi vị trí** dễ dàng -> dùng Lookup Table hoặc CHECK constraint linh hoạt hơn.",
+					"fact": "Nếu đổi `VARCHAR(50)` lên `VARCHAR(200)` trong Postgres, chỉ tốn ~1ms sửa metadata (không viết lại bảng!). Còn đổi từ `TEXT` hay `INT` sang `BIGINT` mới lock toàn bảng.",
+					"takeaway": "Ưu tiên `TEXT` + `CHECK (length(col) <= 200)` và Lookup Table thay cho `ENUM` nếu giá trị hay thay đổi.",
+				},
+				{
+					"tag": "Thực tế",
+					"heading": "Range Types (tsrange/daterange) + EXCLUDE USING gist",
+					"body": "Bài toán đặt phòng / đặt lịch: làm sao cấm 2 người đặt trùng khoảng thời gian của cùng 1 phòng dù gọi song song? Chỉ cần 1 constraint `EXCLUDE USING gist` với `tsrange` — Postgres khoá trùng ngay ở tầng Index, không cần code app check tay!",
+					"code": "CREATE EXTENSION btree_gist;\nALTER TABLE bookings ADD CONSTRAINT no_overlap\n  EXCLUDE USING gist (room_id WITH =, during WITH &&);",
+					"fact": "Toán tử `&&` kiểm tra hai khoảng thời gian có giao nhau (overlap) hay không — an toàn 100% trước Race Condition!",
+					"takeaway": "Dùng tsrange/daterange + EXCLUDE USING gist để chống double-booking ngay ở DB.",
+				},
+			],
+		},
+		{
+			"id": "pg_search_cte",
+			"level": "mid",
+			"title": "Full-Text Search (tsvector), pg_trgm (ILIKE) & Recursive CTE",
+			"steps": [
+				{
+					"tag": "Thực tế",
+					"heading": "Tìm kiếm nhanh không cần Elasticsearch: tsvector & pg_trgm",
+					"body": "Khi cần tìm kiếm văn bản có stemming (`running` -> `run`) và xếp hạng `ts_rank`, dùng `tsvector` + `tsquery` + GIN Index. Khi cần tìm kiếm mờ hoặc `ILIKE '%abc%'` (như tìm tên sản phẩm/email có wildcard ở đầu), bật extension `pg_trgm` + `GIN (col gin_trgm_ops)` để `ILIKE '%abc%'` chạy nhanh tính bằng ms!",
+					"code": "CREATE EXTENSION pg_trgm;\nCREATE INDEX idx_prod_name_trgm ON products USING gin (name gin_trgm_ops);\nSELECT * FROM products WHERE name ILIKE '%coffee%';",
+					"fact": "Bình thường `ILIKE '%coffee%'` luôn chạy Seq Scan dù có B-Tree! Chỉ `pg_trgm` + GIN mới index được wildcard ở đầu (`%...`).",
+					"takeaway": "Dùng tsvector+GIN cho Full-Text Search; dùng pg_trgm+GIN cho ILIKE '%...%' và fuzzy search.",
+				},
+				{
+					"tag": "Nâng cao",
+					"heading": "Recursive CTE (WITH RECURSIVE) & ROLLUP/CUBE",
+					"body": "Dùng `WITH RECURSIVE` để duyệt cây phân cấp (danh mục đa cấp, sơ đồ nhân sự, comment lồng nhau) chỉ trong 1 câu SQL gồm 2 phần: Anchor member + Recursive member nối bằng `UNION ALL`. Dùng `GROUP BY ROLLUP (year, month)` để ra sẵn dòng tổng phụ (subtotal) và tổng cộng.",
+					"code": "WITH RECURSIVE tree AS (\n  SELECT id, parent_id, name, 0 AS depth FROM cats WHERE parent_id IS NULL\n  UNION ALL\n  SELECT c.id, c.parent_id, c.name, t.depth+1 FROM cats c JOIN tree t ON c.parent_id=t.id\n) SELECT * FROM tree;",
+					"fact": "Luôn thêm điều kiện `depth < 20` hoặc `CYCLE` (PG 14+) trong Recursive CTE để tránh vòng lặp vô tận nếu dữ liệu cây bị lỗi vòng tròn!",
+					"takeaway": "Recursive CTE giải quyết cây đa cấp trong 1 query; ROLLUP/CUBE/GROUPING SETS thay nhiều query báo cáo gộp lại.",
+				},
+			],
+		},
 	],
 	"shorts": [
 		{"id": "pgs1", "title": "MVCC", "core": "UPDATE tạo dòng mới (xmax/xmin), không khoá người đọc.", "analogy": "Giống Google Docs lưu bản nháp mới thay vì giật bút khỏi tay người đang đọc.", "one_liner": "Postgres dùng MVCC nên reader không block writer, nhưng cần Autovacuum dọn dead tuples."},
@@ -257,6 +329,8 @@ SPEC = {
 		{"id": "pgs6", "title": "Keyset vs OFFSET", "core": "OFFSET N vẫn quét đủ N dòng rồi bỏ; Keyset nhảy thẳng bằng Index.", "analogy": "Lật từng trang 1..1000 vs mở thẳng chương có đánh dấu trang.", "one_liner": "Trang sâu dùng WHERE (created_at, id) < (...) để tránh O(N) scan."},
 		{"id": "pgs7", "title": "NOT VALID + VALIDATE", "core": "Thêm constraint NOT VALID chỉ khoá metadata ~2ms, rồi VALIDATE không chặn đọc/ghi.", "analogy": "Dán biển 'kiểm tra xe mới vào cổng' ngay lập tức rồi mới đi rà xe đang đỗ trong bãi.", "one_liner": "Không bao giờ ADD CHECK/FK trực tiếp trên bảng lớn production; luôn đi 2 bước NOT VALID -> VALIDATE."},
 		{"id": "pgs8", "title": "HOT Update (Heap-Only Tuple)", "core": "Nếu UPDATE không sửa cột nằm trong Index và còn chỗ trong page, Postgres khỏi cần cập nhật Index!", "analogy": "Đổi nội dung trang sách nhưng số trang không đổi nên khỏi sửa Mục lục.", "one_liner": "Giảm Index thừa giúp kích hoạt HOT update, tăng mạnh throughput ghi."},
+		{"id": "pgs9", "title": "pg_trgm cho ILIKE '%abc%'", "core": "B-Tree bó tay với wildcard ở đầu ('%abc'); pg_trgm + GIN băm 3 ký tự để tìm siêu nhanh.", "analogy": "Thay vì đọc từ đầu tới cuối từng trang sách, tra chỉ mục theo cụm 3 chữ cái.", "one_liner": "Dùng pg_trgm + GIN cho tìm kiếm chứa chuỗi '%...%' trước khi nghĩ tới Elasticsearch."},
+		{"id": "pgs10", "title": "EXCLUDE USING gist", "core": "Ràng buộc chống chồng lấn khoảng thời gian (tsrange) ngay ở tầng DB Index.", "analogy": "Sổ đặt phòng tự khoá nét bút nếu giờ mới đè lên giờ đã có người đặt.", "one_liner": "Dùng tsrange + EXCLUDE USING gist chống double-booking không lo Race Condition."},
 	],
 	"twists": [
 		{
@@ -319,6 +393,30 @@ SPEC = {
 			"why": "ADD CONSTRAINT mặc định giữ ShareRowExclusive/AccessExclusive quét toàn bảng; NOT VALID + VALIDATE tách pha kiểm tra dữ liệu cũ ra khỏi lock ghi.",
 			"interview_say": "Với Senior migration 0-downtime, mọi CHECK/FK constraint trên bảng lớn phải đi qua NOT VALID + VALIDATE CONSTRAINT kèm lock_timeout.",
 		},
+		{
+			"scenario": "Hệ thống đặt phòng họp thi thoảng bị 2 nhân viên đặt trùng cùng 1 phòng vào cùng khung giờ khi bấm nút cùng mili-giây!",
+			"options": [
+				"Dùng cột tsrange + EXCLUDE USING gist (room_id WITH =, during WITH &&) để chặn trùng ở mức DB",
+				"Đổi cột thời gian từ TIMESTAMPTZ sang VARCHAR",
+				"Thêm B-Tree index bình thường trên (room_id, start_at)",
+				"Dùng pg_trgm trên cột tên phòng",
+			],
+			"answer": 0,
+			"why": "B-Tree chỉ kiểm tra trùng giá trị y hệt (=), không chặn được khoảng giao nhau (overlap). GiST + EXCLUDE chặn overlap nguyên tử ở tầng DB.",
+			"interview_say": "Dùng Postgres Range Type (tsrange) kết hợp EXCLUDE USING gist với toán tử && để loại bỏ hoàn toàn double-booking.",
+		},
+		{
+			"scenario": "Chức năng tìm kiếm `WHERE email ILIKE '%nguyen%'` trên bảng 5 triệu user chạy mất 3.5 giây dù đã có B-Tree index trên cột email!",
+			"options": [
+				"B-Tree không dùng được cho wildcard đầu '%'; cài pg_trgm và tạo GIN index (gin_trgm_ops)",
+				"Đổi email từ VARCHAR sang TEXT là tự nhanh",
+				"Chạy VACUUM FULL mỗi ngày",
+				"Thay ILIKE bằng NOT IN",
+			],
+			"answer": 0,
+			"why": "B-Tree sắp xếp từ trái sang phải nên chỉ hỗ trợ tiền tố ('nguyen%'), không hỗ trợ '%nguyen%'. Extension pg_trgm tách trigram kết hợp GIN xử lý cực nhanh.",
+			"interview_say": "Bật pg_trgm + GIN (gin_trgm_ops) để tăng tốc ILIKE '%...%' ngay trên Postgres mà chưa cần dựng Elasticsearch.",
+		},
 	],
 	"deeps": [
 		{
@@ -357,6 +455,8 @@ SPEC = {
 		{"id": "pgq7", "q": "Điều gì xảy ra nếu `SELECT * FROM users WHERE id NOT IN (SELECT owner_id FROM tasks)` khi `tasks.owner_id` có 1 giá trị NULL?", "options": ["Trả về 0 dòng (tập rỗng)", "Bỏ qua NULL và trả về bình thường", "Báo lỗi syntax SQL", "Trả về toàn bộ bảng users"], "answer": 0, "explain": "Trong logic 3 giá trị SQL, so sánh với NULL ra UNKNOWN nên toàn bộ điều kiện NOT IN thành false/unknown. Hãy dùng NOT EXISTS."},
 		{"id": "pgq8", "q": "Để tránh lỗi Dual-Write giữa Postgres và Kafka khi tạo đơn hàng, pattern chuẩn nhất là gì?", "options": ["Transactional Outbox (ghi bảng outbox cùng DB tx) + CDC/Debezium", "Gọi Kafka producer trước rồi mới BEGIN TRANSACTION", "Dùng cron quét toàn bảng mỗi giây", "Tắt WAL trên Postgres"], "answer": 0, "explain": "Ghi cùng 1 DB transaction đảm bảo atomicity; Debezium đọc Logical WAL đẩy sang Kafka an toàn."},
 		{"id": "pgq9", "q": "Cách thêm CHECK/FOREIGN KEY constraint trên bảng 100 triệu dòng đang chạy production mà không chặn ghi?", "options": ["ADD CONSTRAINT ... NOT VALID rồi chạy VALIDATE CONSTRAINT", "Chạy thẳng ALTER TABLE ADD CONSTRAINT trong giờ cao điểm", "Dùng VACUUM FULL trước rồi ADD CONSTRAINT", "Đổi isolation level sang Read Uncommitted"], "answer": 0, "explain": "NOT VALID chỉ khoá metadata tích tắc; VALIDATE CONSTRAINT chỉ dùng ShareUpdateExclusiveLock cho phép đọc/ghi bình thường."},
+		{"id": "pgq10", "q": "Extension & Index nào của Postgres giúp tăng tốc câu truy vấn `WHERE name ILIKE '%coffee%'`?", "options": ["pg_trgm + GIN (gin_trgm_ops)", "B-Tree mặc định", "BRIN", "Hash Index"], "answer": 0, "explain": "pg_trgm tách chuỗi thành các cụm 3 ký tự (trigram) để GIN index hỗ trợ cả wildcard ở đầu."},
+		{"id": "pgq11", "q": "So sánh lưu trữ giữa Postgres và MySQL InnoDB: điểm khác biệt cốt lõi là gì?", "options": ["Postgres tách riêng Heap Table và Index trỏ qua ctid; InnoDB lưu dữ liệu ngay trong Clustered Index theo PK", "Postgres không hỗ trợ MVCC còn MySQL có", "MySQL không có WAL/Redo Log", "Postgres chỉ lưu dữ liệu dạng JSON"], "answer": 0, "explain": "Vì tách Heap + ctid, Secondary Index trong Postgres không bị phình theo kích thước Primary Key như InnoDB."},
 	],
 	"interviews": [
 		{
@@ -386,6 +486,15 @@ SPEC = {
 			],
 			"model_answer": "Áp dụng Expand & Contract: 1) Đặt lock_timeout, thêm cột mới (nullable) + tạo index CONCURRENTLY. 2) Deploy code ghi song song 2 cột (hoặc trigger), backfill dữ liệu cũ theo batch nhỏ. 3) Thêm CHECK (col IS NOT NULL) NOT VALID rồi VALIDATE CONSTRAINT. 4) Chuyển code đọc cột mới và xoá cột cũ ở release sau.",
 		},
+		{
+			"q": "So sánh điểm khác biệt cốt lõi về kiến trúc lưu trữ và MVCC giữa PostgreSQL và MySQL (InnoDB)?",
+			"rubric": [
+				("Heap Table + ctid vs Clustered Index theo PK", ["heap", "ctid", "clustered", "primary key", "secondary"]),
+				("Append-only Tuple (xmin/xmax + Vacuum) vs Undo Log", ["xmin", "xmax", "vacuum", "undo", "append"]),
+				("Process-per-connection vs Thread-per-connection", ["process", "thread", "pgbouncer"]),
+			],
+			"model_answer": "1) Lưu trữ: InnoDB dùng Clustered Index (dữ liệu nằm ngay trong lá PK nên PK lớn làm phình Secondary Index), còn Postgres dùng Heap Table tách riêng và mọi Index trỏ qua `ctid`. 2) MVCC: InnoDB sửa tại chỗ và đẩy bản cũ vào Undo Log, còn Postgres ghi tuple mới (`xmin/xmax`) nên cần Autovacuum dọn dead tuples. 3) Kết nối: Postgres dùng process-per-connection (nên cần PgBouncer), MySQL dùng thread-per-connection.",
+		},
 	],
 	"facts": [
 		{"kind": "FACT", "title": "COUNT(*) chậm hơn bạn nghĩ", "body": "Do MVCC, Postgres không lưu tổng số dòng toàn cục mà phải đếm những dòng nhìn thấy được trong transaction hiện tại -> COUNT(*) trên bảng lớn tốn Seq/Index-Only Scan.", "tip": "Nếu chỉ cần số gần đúng (vd: dashboard), đọc reltuples từ pg_class cực nhanh (~0ms)!"},
@@ -396,5 +505,7 @@ SPEC = {
 		{"kind": "FACT", "title": "VACUUM FULL khoá toàn bảng", "body": "VACUUM thường chạy nền không khoá app, nhưng chỉ tái sử dụng chỗ trống nội bộ. VACUUM FULL viết lại toàn bộ bảng để trả dung lượng cho OS nhưng giữ AccessExclusiveLock.", "tip": "Trên production muốn thu hồi dung lượng đĩa mà không downtime, hãy dùng pg_repack."},
 		{"kind": "TIP", "title": "Trick fillfactor=80 cho bảng UPDATE nhiều", "body": "Nếu bảng hay UPDATE các cột không nằm trong Index, đặt `WITH (fillfactor = 80)` để chừa sẵn 20% trống trong mỗi page 8KB -> Postgres cập nhật ngay trong cùng page (HOT Update) cực nhanh và ít bloat!", "tip": "Kết hợp giảm Index thừa để tối đa hoá tỷ lệ HOT Update (`n_tup_hot_upd` trong `pg_stat_user_tables`)."},
 		{"kind": "FACT", "title": "synchronous_commit = local vs on vs remote_apply", "body": "Nếu set `synchronous_commit = off` cho log không quan trọng, throughput ghi tăng gấp 3–5 lần (vì không chờ fsync WAL) và nếu crash chỉ mất tối đa ~0.6s gần nhất chứ KHÔNG làm hỏng DB!", "tip": "Có thể set `SET LOCAL synchronous_commit = off` ngay trong 1 transaction ghi audit/telemetry không quá nhạy cảm."},
+		{"kind": "FACT", "title": "TEXT và VARCHAR(n) trong Postgres nhanh y hệt nhau", "body": "Khác với một số DB cũ, Postgres lưu TEXT và VARCHAR bằng cùng 1 cấu trúc varlena bên dưới. Đặt VARCHAR(255) theo thói quen không hề giúp nhanh hơn TEXT!", "tip": "Dùng TEXT kết hợp CHECK (length(col) <= 255) nếu muốn dễ nới giới hạn sau này không cần ALTER TYPE."},
+		{"kind": "TIP", "title": "Luôn dùng TIMESTAMPTZ thay cho TIMESTAMP", "body": "`TIMESTAMP` (without time zone) bỏ qua múi giờ rất dễ lệch giờ khi server chuyển UTC/local. `TIMESTAMPTZ` luôn chuẩn hoá lưu UTC nội bộ (vẫn 8 bytes!) và tự đổi theo timezone kết nối.", "tip": "Quy tắc vàng: mọi cột created_at/updated_at trên Postgres luôn là `TIMESTAMPTZ`."},
 	],
 }
