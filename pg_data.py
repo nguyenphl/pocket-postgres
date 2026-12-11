@@ -700,5 +700,216 @@ SPEC = {
 			"senior": "Dùng PgBouncer Transaction Pooling + dùng `SET LOCAL` trong transaction + bật hỗ trợ protocol-level prepared statements (PgBouncer 1.21+) hoặc tắt prepare ở driver.",
 			"exception": "Dịch vụ ít connection (<100 tổng) cần `LISTEN/NOTIFY` dài hạn thì dùng Session Pooling hoặc nối thẳng.",
 		},
+		{
+			"tag": "UUIDv4 vs v7",
+			"q": "Tại sao dùng `UUIDv4` ngẫu nhiên làm Primary Key lại làm B-Tree phình to và chậm dần theo thời gian?",
+			"physics": (
+				"1) B-Tree sắp xếp theo giá trị khóa. `UUIDv4` ngẫu nhiên hoàn toàn khiến mỗi `INSERT` nhảy vào 1 leaf page bất kỳ trên đĩa thay vì trang cuối.\n"
+				"2) Hậu quả: Gây **Page Split** liên tục, hệ số lấp đầy trang giảm còn ~50%, **Cache Hit Ratio** tụt mạnh (không giữ được hot pages trong RAM), và sinh lượng **Full Page Writes** khổng lồ vào WAL!"
+			),
+			"senior": "Dùng `UUIDv7` (có 48-bit timestamp tăng dần ở đầu -> append-only vào cuối B-Tree như `BIGINT`) hoặc `BIGINT GENERATED ALWAYS AS IDENTITY` nội bộ + UUIDv7 public.",
+			"exception": "Bảng nhỏ < 100k dòng hoặc cần che giấu hoàn toàn tốc độ tăng trưởng dữ liệu ở API public (có thể dùng `UUIDv7` chỉ lộ timestamp ms hoặc mã hoá ID).",
+		},
+		{
+			"tag": "COUNT(*)",
+			"q": "Tại sao `SELECT COUNT(*) FROM orders` trên Postgres lại chậm hơn nhiều người nghĩ?",
+			"physics": (
+				"1) Do MVCC, mỗi transaction có snapshot `xmin/xmax` riêng; Index không lưu visibility bit cho từng transaction nên Postgres phải kiểm tra **Visibility Map** (và chui xuống Heap nếu trang chưa all-visible).\n"
+				"2) Nếu không có `WHERE` thu hẹp, Postgres phải quét toàn bộ Index hoặc toàn bảng `orders` -> tốn I/O và CPU tuyến tính `O(N)`!"
+			),
+			"senior": "Dùng Keyset Pagination (bỏ tổng số trang), hoặc ước lượng nhanh từ `pg_class.reltuples` (`EXPLAIN` / `pg_stat_user_tables`), hoặc lưu bảng counter cập nhật bất đồng bộ.",
+			"exception": "Bảng đã được `VACUUM` sạch (Visibility Map gần 100% all-visible) và có Index nhỏ gọn, hoặc cần đếm chính xác sau filter `WHERE` rất hẹp.",
+		},
+		{
+			"tag": "Search/Trigram",
+			"q": "Tại sao `WHERE name ILIKE '%coffee%'` vẫn `Seq Scan` dù cột `name` đã có B-Tree Index?",
+			"physics": (
+				"1) B-Tree sắp xếp chuỗi theo thứ tự từ trái sang phải (prefix). Khi bạn đặt dấu `%` ở đầu (`%coffee%`), Postgres không biết ký tự đầu tiên là gì nên không thể tìm điểm bắt đầu trên cây B-Tree!\n"
+				"2) Kết quả: Bắt buộc `Seq Scan` đọc 100% bảng."
+			),
+			"senior": "Dùng extension `pg_trgm` + `GIN (name gin_trgm_ops)` cho tìm kiếm chứa chuỗi (`%...%`), hoặc dùng `tsvector` + GIN cho Full-Text Search.",
+			"exception": "Nếu chỉ tìm tiền tố `LIKE 'coffee%'` (không có `%` ở đầu) và collation là `C` hoặc dùng `text_pattern_ops`, B-Tree vẫn dùng được bình thường.",
+		},
+		{
+			"tag": "Sargable",
+			"q": "Tại sao `WHERE DATE(created_at) = '2026-12-01'` không dùng được Index trên `created_at`?",
+			"physics": (
+				"1) B-Tree lưu giá trị gốc của `created_at` (`TIMESTAMPTZ`), KHÔNG lưu kết quả sau khi gọi hàm `DATE(...)`.\n"
+				"2) Bọc cột trong hàm (`DATE()`, `LOWER()`, `+ 1`) làm điều kiện trở thành **Non-Sargable** -> Postgres phải tính hàm cho từng dòng rồi quét toàn bảng."
+			),
+			"senior": "Viết lại thành khoảng nửa mở giữ nguyên cột trần: `WHERE created_at >= '2026-12-01 00:00:00+00' AND created_at < '2026-12-02 00:00:00+00'`.",
+			"exception": "Nếu bắt buộc lọc theo hàm (như `LOWER(email)`), hãy tạo **Expression Index**: `CREATE INDEX CONCURRENTLY idx_email_low ON users (LOWER(email))`.",
+		},
+		{
+			"tag": "OR Trap",
+			"q": "Tại sao `WHERE user_id = 10 OR email = 'a@b.com'` dễ chạy chậm hơn tách thành 2 query?",
+			"physics": (
+				"1) Một B-Tree đơn trên `user_id` không tìm được `email`, và ngược lại. Nếu 1 trong 2 cột không có index (hoặc selectivity kém), Postgres từ bỏ index và rơi thẳng về `Seq Scan` toàn bảng!\n"
+				"2) Kể cả có 2 index, `BitmapOr` vẫn tốn công ghép 2 bitmap lớn."
+			),
+			"senior": "Đảm bảo cả 2 nhánh đều có Index, hoặc viết lại bằng `UNION` / `UNION ALL` (khi 2 nhánh loại trừ nhau) để mỗi nhánh dùng Index Scan sạch sẽ.",
+			"exception": "Hai điều kiện nằm trên CÙNG 1 cột (vd: `status IN ('PAID', 'SHIPPED')`) thì B-Tree xử lý rất tốt.",
+		},
+		{
+			"tag": "JSONB",
+			"q": "Tại sao không lưu toàn bộ bảng nghiệp vụ vào 1 cột `JSONB data` cho khỏi cần migration?",
+			"physics": (
+				"1) **Mất thống kê cột (`pg_statistic`)**: Postgres không biết phân phối dữ liệu bên trong key của JSONB -> Planner ước lượng sai số dòng (`rows`) -> chọn sai Join (Nested Loop thay vì Hash Join).\n"
+				"2) **TOAST & Write Amplification**: Sửa 1 field nhỏ trong JSONB > 2KB buộc Postgres giải nén & ghi lại toàn bộ cục JSONB mới vào WAL + TOAST table!"
+			),
+			"senior": "Cột lõi (ID, status, foreign key, số tiền, ngày tháng) luôn là cột quan hệ chuẩn; chỉ dùng `JSONB` (kèm GIN Index nếu cần tìm) cho metadata động/thưa.",
+			"exception": "Log sự kiện, cấu hình webhook tùy biến của từng tenant, hoặc payload raw từ bên thứ 3.",
+		},
+		{
+			"tag": "INT vs BIGINT",
+			"q": "Tại sao mọi bảng chính nên dùng `BIGINT` cho PK thay vì `INT` (`SERIAL`)?",
+			"physics": (
+				"1) `INT` có giới hạn tối đa ~2,14 tỷ (`2^31 - 1`). Khi bảng có nhiều lượt `INSERT` thất bại/rollback hoặc upsert, sequence vẫn tăng vọt và chạm trần nhanh hơn số dòng thực tế!\n"
+				"2) Khi chạm trần (`integer out of range`), toàn bộ hệ thống ngừng ghi; đổi `INT -> BIGINT` trên bảng vài tỷ dòng cần `AccessExclusiveLock` gây downtime rất lớn!"
+			),
+			"senior": "Luôn dùng `BIGINT GENERATED ALWAYS AS IDENTITY` cho khóa chính ngay từ ngày đầu (chỉ tốn thêm 4 bytes/dòng nhưng tránh thảm họa).",
+			"exception": "Bảng danh mục tĩnh siêu nhỏ (< vài nghìn dòng như bảng quốc gia, loại tiền tệ) có thể dùng `SMALLINT` hoặc `INT`.",
+		},
+		{
+			"tag": "FK Index",
+			"q": "Tại sao Postgres KHÔNG tự tạo Index cho cột Foreign Key và quên tạo sẽ gây chết lock gì?",
+			"physics": (
+				"1) Khác MySQL/InnoDB, Postgres chỉ tự tạo Index cho PK/UNIQUE ở bảng cha, **KHÔNG tự tạo Index ở cột FK của bảng con**.\n"
+				"2) Khi bạn `DELETE` hoặc `UPDATE PK` ở bảng cha (vd: xóa 1 `user`), Postgres phải kiểm tra xem có dòng con nào ở `orders(user_id)` tham chiếu tới không -> không có Index nên nó **`Seq Scan` toàn bộ bảng `orders`** và giữ lock lâu!"
+			),
+			"senior": "Luôn tự tạo Index cho mọi cột Foreign Key có khả năng join hoặc bị parent `DELETE/UPDATE` (`CREATE INDEX CONCURRENTLY idx_orders_user_id ON orders(user_id)`).",
+			"exception": "Bảng cha chỉ append-only và tuyệt đối không bao giờ `DELETE` hay `UPDATE` khóa chính.",
+		},
+		{
+			"tag": "Idle in Tx",
+			"q": "Tại sao một connection ở trạng thái `idle in transaction` lại có thể làm phình đĩa TOÀN BỘ database?",
+			"physics": (
+				"1) Khi 1 transaction mở `BEGIN` rồi quên `COMMIT` (do app gọi HTTP ra ngoài hoặc bug pool), nó giữ nguyên 1 snapshot `xmin` cũ.\n"
+				"2) **Autovacuum bị trói tay**: Postgres KHÔNG DÁM dọn bất kỳ dead tuple nào sinh ra sau mốc `xmin` đó trên MỌI bảng vì sợ transaction đang treo kia vẫn cần đọc phiên bản cũ -> Table Bloat bùng nổ toàn DB!"
+			),
+			"senior": "Không bao giờ gọi HTTP/I/O ngoài trong lúc mở DB transaction; cấu hình `idle_in_transaction_session_timeout = '30s'` và `statement_timeout` trên Postgres.",
+			"exception": "Job chạy phân tích đọc dài hạn nên chạy trên Read Replica riêng hoặc cấu hình `hot_standby_feedback` cẩn thận.",
+		},
+		{
+			"tag": "SELECT *",
+			"q": "Tại sao `SELECT *` trên production lại phá hỏng Index-Only Scan và làm chậm mạng?",
+			"physics": (
+				"1) Phá **Index-Only Scan**: Nếu bạn đã tạo Covering Index `(user_id) INCLUDE (status)`, nhưng code vẫn `SELECT *`, Postgres buộc phải chạy ngược xuống Heap (và cả TOAST nếu có cột text/jsonb lớn) để lấy các cột còn lại.\n"
+				"2) Schema Coupling: Thêm 1 cột `BLOB/TEXT` nặng sau này làm mọi API `SELECT *` tự động chậm và tốn RAM deserialize."
+			),
+			"senior": "Luôn liệt kê đúng cột cần dùng ở câu `SELECT` (projection ở DTO/EF/SQL) để tối đa Index-Only Scan và giảm băng thông.",
+			"exception": "Truy vấn ad-hoc debug bằng tay trên psql/DBeaver.",
+		},
+		{
+			"tag": "Queue/SKIP LOCKED",
+			"q": "Khi dùng Postgres làm hàng đợi việc nhẹ (Outbox/Job), tại sao `FOR UPDATE` thường lại tắc nghẽn và phải thêm `SKIP LOCKED`?",
+			"physics": (
+				"1) Nếu 10 worker cùng chạy `SELECT ... LIMIT 1 FOR UPDATE`, Worker 1 khóa dòng #1; 9 worker còn lại **đứng chờ** chính dòng #1 đó thay vì lấy dòng #2..#10 -> cả 10 worker chạy tuần tự như 1 worker!\n"
+				"2) `FOR UPDATE SKIP LOCKED` bảo Postgres bỏ qua các dòng đang bị worker khác khóa và bốc ngay dòng rảnh tiếp theo."
+			),
+			"senior": "Dùng `SELECT id FROM outbox WHERE status='NEW' ORDER BY id LIMIT 50 FOR UPDATE SKIP LOCKED` (và nếu tải >5k–10k msg/s thì chuyển sang Kafka/RabbitMQ + Debezium CDC).",
+			"exception": "Khi bắt buộc phải xử lý tuần tự tuyệt đối 1 dòng tại 1 thời điểm theo thứ tự toàn cục.",
+		},
+		{
+			"tag": "Replica Lag",
+			"q": "Tại sao tách Read sang Read Replica lại gây lỗi 'vừa tạo đơn xong F5 không thấy đâu'?",
+			"physics": (
+				"1) Streaming Replication mặc định là **Asynchronous** (WAL gửi từ Primary sang Replica có độ trễ vài chục ms tới vài giây khi tải cao).\n"
+				"2) App vừa `INSERT` lên Primary xong, ngay lập tức `SELECT` từ Read Replica -> dữ liệu chưa kịp replay xong trên Replica -> trả về 404 / danh sách rỗng (**Read-your-own-writes anomaly**)."
+			),
+			"senior": "Đọc ngay sau khi ghi (Checkout, Profile vừa sửa) phải route về **Primary**, hoặc đọc LSN (`pg_current_wal_lsn()`) để chờ Replica đuổi kịp; Read Replica dành cho báo cáo, search, analytics.",
+			"exception": "Có thể bật `synchronous_commit = remote_apply` nếu bắt buộc đọc nhất quán tuyệt đối trên Replica, nhưng sẽ đánh đổi bằng latency mọi lệnh ghi.",
+		},
+		{
+			"tag": "CTE Materialize",
+			"q": "Tại sao `WITH cte AS (...)` đôi khi lại chặn Planner đẩy điều kiện `WHERE` vào bên trong?",
+			"physics": (
+				"1) Trước Postgres 12, mọi CTE (`WITH`) đều bị ép **Materialize** (chạy hết CTE ra bảng tạm trước rồi mới lọc `WHERE` ở ngoài -> mất Index!).\n"
+				"2) Từ PG 12+, CTE không tham chiếu nhiều lần được inline tự động, NHƯNG nếu CTE được gọi >= 2 lần hoặc có từ khóa `MATERIALIZED`, nó vẫn thành **Optimization Fence**."
+			),
+			"senior": "Hiểu rõ `WITH ... AS MATERIALIZED` (khi muốn ép chạy đúng 1 lần, vd `INSERT/UPDATE ... RETURNING`) vs `NOT MATERIALIZED` (hoặc viết Subquery/JOIN để đẩy predicate xuống Index).",
+			"exception": "Khi cố tình cần `MATERIALIZED` để tránh gọi lại 1 hàm tốn CPU hoặc `random()` nhiều lần.",
+		},
+		{
+			"tag": "Unlogged Table",
+			"q": "Tại sao không đặt bảng quan trọng thành `UNLOGGED` để ghi nhanh gấp 3–5 lần?",
+			"physics": (
+				"1) `UNLOGGED TABLE` bỏ qua việc ghi **WAL (Write-Ahead Log)** nên tốc độ `INSERT/UPDATE` cực nhanh.\n"
+				"2) Đánh đổi chí mạng: Vì không có WAL nên bảng `UNLOGGED` **KHÔNG được nhân bản sang Standby/Replica**, và nếu Postgres crash/restart đột ngột, **toàn bộ dữ liệu trong bảng bị TRUNCATE sạch sẽ về 0 dòng**!"
+			),
+			"senior": "Tuyệt đối dùng Logged Table (mặc định) cho mọi dữ liệu nghiệp vụ; chỉ dùng `UNLOGGED` cho bảng cache tạm, staging ETL dễ nạp lại, hoặc session có thể mất.",
+			"exception": "Dữ liệu tạm tính toán lại được hoàn toàn từ nguồn khác (staging import).",
+		},
+		{
+			"tag": "work_mem Trap",
+			"q": "Tại sao thấy query sort chậm lại không nên tăng `work_mem = '512MB'` ở cấp toàn cục (`postgresql.conf`)?",
+			"physics": (
+				"1) `work_mem` KHÔNG phải giới hạn cho cả server hay cả 1 connection, mà là giới hạn RAM cho **MỖI phép Sort / Hash Join / HashAggregate trong 1 query**!\n"
+				"2) Một query phức tạp có 4 phép Hash/Sort × 100 kết nối đồng thời = `4 × 100 × 512MB = 200GB RAM` -> kích hoạt **Linux OOM Killer** bắn sập tiến trình Postgres!"
+			),
+			"senior": "Giữ `work_mem` mặc định vừa phải (vd: 8MB–32MB) ở cấp global; chỉ dùng `SET LOCAL work_mem = '256MB'` bên trong transaction của job báo cáo/ETL cụ thể.",
+			"exception": "Server chuyên dụng ít kết nối đồng thời (OLAP/Data Warehouse) có RAM dư lớn.",
+		},
+		{
+			"tag": "TRUNCATE vs DROP",
+			"q": "Tại sao xóa toàn bộ dữ liệu cũ theo tháng không dùng `DELETE FROM logs WHERE ...`, và `TRUNCATE` khác gì `DROP PARTITION`?",
+			"physics": (
+				"1) `DELETE` hàng chục triệu dòng sinh lượng WAL khổng lồ, đẩy replication lag tăng vọt và để lại hàng chục GB dead tuples gây bloat.\n"
+				"2) `TRUNCATE` xóa sạch cả bảng (không theo `WHERE`) và giữ `AccessExclusiveLock`.\n"
+				"3) Với Partitioned Table, `DROP TABLE logs_2025_01` (hoặc `DETACH PARTITION CONCURRENTLY` từ PG 14+) giải phóng toàn bộ đĩa cho OS trong vài mili-giây với chi phí gần bằng 0!"
+			),
+			"senior": "Thiết kế Range Partitioning theo thời gian cho bảng log/event/order lớn để dọn dữ liệu cũ bằng `DETACH PARTITION CONCURRENTLY` + `DROP TABLE`.",
+			"exception": "Bảng nhỏ chỉ xóa vài trăm/vài nghìn dòng mỗi ngày thì `DELETE` theo batch (LIMIT 5000) là đủ.",
+		},
+		{
+			"tag": "DB Triggers",
+			"q": "Tại sao không dùng Database Trigger cho nghiệp vụ gửi thông báo, cộng điểm hay đồng bộ bảng chéo?",
+			"physics": (
+				"1) **Hidden Side-Effects**: Đọc code backend thấy mỗi lệnh `INSERT order`, không ngờ dưới DB tự chạy 5 trigger ghi sang 5 bảng khác -> cực khó debug, trace log và viết unit test.\n"
+				"2) **Sát thủ Bulk Insert**: Trigger chạy `FOR EACH ROW` biến 1 lệnh batch insert 10.000 dòng thành 10.000 lần thực thi hàm tuần tự trong cùng transaction!"
+			),
+			"senior": "Đưa nghiệp vụ vào tầng Application/Domain + Outbox Pattern; chỉ dùng Trigger cho audit log mức hạ tầng cực gọn hoặc `updated_at`.",
+			"exception": "Audit log tuân thủ bảo mật bắt buộc ghi lại mọi sửa đổi kể cả khi DBA sửa tay trực tiếp trên SQL.",
+		},
+		{
+			"tag": "Plan Cache Trap",
+			"q": "Tại sao Prepared Statement chạy 5 lần đầu nhanh, tới lần thứ 6 bỗng nhiên chậm đột biến?",
+			"physics": (
+				"1) Postgres mặc định dùng **Custom Plan** cho 5 lần gọi đầu tiên (dựa vào giá trị tham số cụ thể như `status = 'FAILED'` chiếm 0.1% -> chọn Index Scan).\n"
+				"2) Từ lần thứ 6, nếu chi phí ước lượng tương đương, Postgres chuyển sang **Generic Plan** dùng chung cho mọi tham số -> nếu giá trị phổ biến là `'PAID'` (99%), Generic Plan có thể chọn **`Seq Scan`** và từ đó về sau mọi query `'FAILED'` cũng bị ép chạy Seq Scan!"
+			),
+			"senior": "Tách riêng câu query hoặc dùng Partial Index (`WHERE status = 'FAILED'`) / `plan_cache_mode = force_custom_plan` cho các cột phân phối dữ liệu lệch (skewed).",
+			"exception": "Dữ liệu phân phối đều (như tra cứu theo `user_id` hoặc `order_id` duy nhất).",
+		},
+		{
+			"tag": "2PC vs Outbox",
+			"q": "Tại sao không dùng Distributed Transaction 2PC (`PREPARE TRANSACTION`) để ghi đồng bộ Postgres + Service khác?",
+			"physics": (
+				"1) **Blocking Protocol**: Khi coordinator sập giữa pha `PREPARE` và `COMMIT`, transaction bị kẹt ở trạng thái `prepared` vô thời hạn.\n"
+				"2) Trong suốt lúc kẹt đó, nó **giữ chặt toàn bộ row lock** và **ghim `xmin` chặn Autovacuum**, khiến các bảng liên quan tắc nghẽn dây chuyền!"
+			),
+			"senior": "Dùng **Transactional Outbox + Saga Pattern** (Eventual Consistency): mỗi service commit local transaction nhanh gọn và giao tiếp qua Message Queue có Idempotency.",
+			"exception": "Hệ thống tài chính legacy bắt buộc dùng XA/2PC nội bộ trong cụm kiểm soát chặt và có timeout thu hồi thủ công.",
+		},
+		{
+			"tag": "DB as Queue",
+			"q": "Khi tải lên tới 10.000 msg/giây, tại sao không dùng bảng Postgres làm Message Queue thay cho Kafka/RabbitMQ?",
+			"physics": (
+				"1) Bảng Queue trên Postgres bị **`INSERT` rồi `UPDATE/DELETE` liên tục** -> sinh dead tuples với tốc độ chóng mặt, Index phình to nhanh hơn bảng, Autovacuum phải chạy hết công suất tranh giành I/O với query nghiệp vụ!\n"
+				"2) Polling `SELECT` liên tục đốt CPU và connection pool kể cả khi không có job mới."
+			),
+			"senior": "Dùng Kafka/RabbitMQ làm broker chuyên dụng; Postgres chỉ giữ vai trò **Outbox/Inbox ngắn hạn** (hoặc dùng Debezium CDC đọc WAL trực tiếp để khỏi phải polling).",
+			"exception": "Hệ thống nhỏ/vừa (< 100–500 jobs/giây) dùng `SKIP LOCKED` + Partitioning theo ngày cho bảng job giúp giảm bớt 1 hạ tầng cần vận hành.",
+		},
+		{
+			"tag": "CHAR vs TEXT",
+			"q": "Tại sao trong Postgres không nên dùng `CHAR(n)` cho mã cố định và `VARCHAR(50)` không nhanh hơn `TEXT`?",
+			"physics": (
+				"1) `CHAR(n)` tự động **đệm dấu cách (`space-padding`)** cho đủ `n` ký tự -> tốn thêm dung lượng lưu trữ và dễ gây lỗi so sánh chuỗi với app.\n"
+				"2) Trong nội bộ Postgres, `VARCHAR(n)` và `TEXT` dùng chung 1 kiểu lưu trữ `varlena` và tốc độ đọc/ghi **giống hệt nhau**; điểm khác duy nhất là `VARCHAR(n)` chặn cứng độ dài ở mức schema."
+			),
+			"senior": "Dùng `TEXT` kèm `CHECK (length(code) <= 50)` (dễ đổi giới hạn độ dài bằng `NOT VALID` -> `VALIDATE` không cần rewrite/lock bảng như thu hẹp `VARCHAR`).",
+			"exception": "Khi cần tuân thủ chuẩn SQL đa DBMS (hoặc ORM yêu cầu rõ `VARCHAR(n)`).",
+		},
 	],
 }
