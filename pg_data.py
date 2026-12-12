@@ -1233,7 +1233,7 @@ SPEC = {
 		{"kind": "TIP", "title": "UUIDv4 gây phân mảnh B-Tree Index", "body": "UUIDv4 ngẫu nhiên làm mỗi INSERT nhảy lung tung khắp B-Tree -> cache miss liên tục. UUIDv7 (có timestamp ở đầu) giữ thứ tự chèn tuần tự như BIGINT.", "tip": "Nếu dùng UUID làm PK trên Postgres, hãy ưu tiên UUIDv7 (hàm uuidv7() có sẵn từ Postgres 18)."},
 		{"kind": "FACT", "title": "VACUUM FULL khoá toàn bảng", "body": "VACUUM thường chạy nền không khoá app, nhưng chỉ tái sử dụng chỗ trống nội bộ. VACUUM FULL viết lại toàn bộ bảng để trả dung lượng cho OS nhưng giữ AccessExclusiveLock.", "tip": "Trên production muốn thu hồi dung lượng đĩa mà không downtime, hãy dùng pg_repack."},
 		{"kind": "TIP", "title": "Trick fillfactor=80 cho bảng UPDATE nhiều", "body": "Nếu bảng hay UPDATE các cột không nằm trong Index, đặt `WITH (fillfactor = 80)` để chừa sẵn 20% trống trong mỗi page 8KB -> Postgres cập nhật ngay trong cùng page (HOT Update) cực nhanh và ít bloat!", "tip": "Kết hợp giảm Index thừa để tối đa hoá tỷ lệ HOT Update (`n_tup_hot_upd` trong `pg_stat_user_tables`)."},
-		{"kind": "FACT", "title": "synchronous_commit = local vs on vs remote_apply", "body": "Nếu set `synchronous_commit = off` cho log không quan trọng, throughput ghi tăng gấp 3–5 lần (vì không chờ fsync WAL) và nếu crash chỉ mất tối đa ~0.6s gần nhất chứ KHÔNG làm hỏng DB!", "tip": "Có thể set `SET LOCAL synchronous_commit = off` ngay trong 1 transaction ghi audit/telemetry không quá nhạy cảm."},
+		{"kind": "FACT", "title": "synchronous_commit = off: đổi độ bền lấy độ trễ ghi", "body": "Nếu set `synchronous_commit = off` cho log không quan trọng, commit không chờ fsync WAL nên độ trễ ghi giảm (mức tăng throughput tuỳ tải, không có con số cố định). Nếu crash có thể mất các commit gần nhất, tối đa khoảng 3 lần wal_writer_delay (mặc định 200ms, tức ~0,6s), nhưng KHÔNG làm hỏng DB.", "tip": "Có thể set `SET LOCAL synchronous_commit = off` ngay trong 1 transaction ghi audit/telemetry không quá nhạy cảm."},
 		{"kind": "FACT", "title": "TEXT và VARCHAR(n) trong Postgres nhanh y hệt nhau", "body": "Khác với một số DB cũ, Postgres lưu TEXT và VARCHAR bằng cùng 1 cấu trúc varlena bên dưới. Đặt VARCHAR(255) theo thói quen không hề giúp nhanh hơn TEXT!", "tip": "Dùng TEXT kết hợp CHECK (length(col) <= 255) nếu muốn dễ nới giới hạn sau này không cần ALTER TYPE."},
 		{"kind": "TIP", "title": "Luôn dùng TIMESTAMPTZ thay cho TIMESTAMP", "body": "`TIMESTAMP` (without time zone) bỏ qua múi giờ rất dễ lệch giờ khi server chuyển UTC/local. `TIMESTAMPTZ` luôn chuẩn hoá lưu UTC nội bộ (vẫn 8 bytes!) và tự đổi theo timezone kết nối.", "tip": "Quy tắc vàng: mọi cột created_at/updated_at trên Postgres luôn là `TIMESTAMPTZ`."},
 	],
@@ -2216,3 +2216,16 @@ from pg_labs import LABS as _LABS  # noqa: E402
 
 SPEC["deeps"] = SPEC["deeps"] + _EXTRA_DEEPS
 SPEC["labs"] = _LABS
+
+import pg_extra as _x  # noqa: E402
+
+SPEC["lessons"] = SPEC["lessons"] + _x.LESSONS
+SPEC["shorts"] = SPEC["shorts"] + _x.SHORTS
+SPEC["facts"] = SPEC["facts"] + _x.FACTS
+SPEC["quizzes"] = SPEC["quizzes"] + _x.QUIZZES
+SPEC["twists"] = SPEC["twists"] + _x.TWISTS
+SPEC["whynots"] = SPEC["whynots"] + _x.WHYNOTS
+SPEC["interviews"] = SPEC["interviews"] + _x.INTERVIEWS
+SPEC["topic_drills"] = SPEC["topic_drills"] + _x.DRILLS
+SPEC["deeps"] = SPEC["deeps"] + _x.DEEPS
+SPEC["labs"] = SPEC["labs"] + _x.LABS
