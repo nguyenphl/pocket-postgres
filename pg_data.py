@@ -166,20 +166,53 @@ SPEC = {
 		{
 			"id": "pg_lock",
 			"level": "mid",
-			"title": "Isolation Levels, SELECT FOR UPDATE & SKIP LOCKED",
+			"title": "Isolation Levels, Lock Ordering, NOWAIT & SKIP LOCKED",
 			"steps": [
 				{
 					"tag": "Bản chất",
 					"heading": "Read Committed (mặc định) vs Repeatable Read vs Serializable",
-					"body": "Read Committed thấy dữ liệu đã commit mới nhất ở mỗi câu lệnh (dễ dính Lost Update nếu đọc-rồi-cộng ở app). Giải pháp: dùng UPDATE atomic (SET qty = qty - 1 WHERE qty > 0) hoặc SELECT ... FOR UPDATE.",
-					"code": "SELECT id FROM jobs WHERE status='NEW' ORDER BY id LIMIT 10 FOR UPDATE SKIP LOCKED;",
-					"takeaway": "SKIP LOCKED biến Postgres thành job queue an toàn không đụng lock giữa các worker.",
+					"body": (
+						"1) Read Committed: Mỗi câu lệnh (statement) thấy snapshot đã commit mới nhất tại thời điểm lệnh đó bắt đầu -> dễ dính Lost Update nếu app đọc-rồi-cộng (`SELECT qty` -> tính ở app -> `UPDATE qty`).\n"
+						"2) Repeatable Read: Toàn bộ transaction dùng 1 snapshot cố định; nếu 2 tx cùng UPDATE 1 dòng, tx đến sau bị abort với `ERROR: could not serialize access due to concurrent update`.\n"
+						"3) Giải pháp chuẩn: dùng atomic `UPDATE ... WHERE qty >= $2 RETURNING qty` hoặc `SELECT ... FOR UPDATE`."
+					),
+					"code": (
+						"-- Job queue an toàn không đụng lock giữa các worker:\n"
+						"SELECT id, payload FROM jobs\n"
+						"WHERE status = 'NEW'\n"
+						"ORDER BY id\n"
+						"LIMIT 10\n"
+						"FOR UPDATE SKIP LOCKED;"
+					),
+					"takeaway": "SKIP LOCKED biến Postgres thành job queue an toàn không đụng lock; atomic UPDATE chống Lost Update ở Read Committed.",
 				},
 				{
-					"tag": "Bẫy",
-					"heading": "Tránh Deadlock như thế nào?",
-					"body": "Deadlock xảy ra khi Tx1 khoá A chờ B, Tx2 khoá B chờ A. Cách phòng: mọi transaction phải khoá tài nguyên theo CÙNG MỘT THỨ TỰ (vd: sort id tăng dần trước khi UPDATE).",
-					"takeaway": "Khoá theo thứ tự ID cố định + giữ transaction ngắn nhất có thể.",
+					"tag": "Staff/Principal",
+					"heading": "Deadlock & Lock Ordering: Phá vỡ vòng chờ (Circular Wait)",
+					"body": (
+						"1) Nguyên nhân Deadlock: Tx1 khoá row id=10 rồi xin khoá id=20; cùng lúc Tx2 khoá id=20 rồi xin khoá id=10 -> chờ vòng tròn.\n"
+						"2) Vì sao `ORDER BY id` phá vỡ Deadlock? Khi mọi transaction đều Acquire Lock theo CÙNG MỘT THỨ TỰ toàn cục (tăng dần theo PK `id`), đồ thị chờ (Wait-For Graph) trở thành DAG không chu trình -> triệt tiêu Circular Wait!\n"
+						"3) Bẫy `UPDATE ... WHERE id = ANY($1)`: Postgres KHÔNG đảm bảo thứ tự khoá nếu plan dùng Hash/Seq Scan! Phải khoá trước bằng CTE `SELECT id FROM ... WHERE id = ANY($1) ORDER BY id FOR UPDATE`, rồi mới `UPDATE`.\n"
+						"4) Timeout & Fail-fast: Luôn đặt `SET LOCAL lock_timeout = '2s'` (tránh kẹt dây chuyền sau `ALTER TABLE` hoặc row lock lâu). `deadlock_timeout` (mặc định 1s) là thời gian Postgres chờ trước khi chạy Deadlock Detector — không nên đặt quá nhỏ vì tốn CPU kiểm tra đồ thị."
+					),
+					"code": (
+						"-- AN TOÀN: Khoá theo thứ tự id tăng dần trước khi trừ tồn kho nhiều SKU\n"
+						"BEGIN;\n"
+						"SET LOCAL lock_timeout = '1500ms';\n"
+						"WITH locked AS (\n"
+						"  SELECT id FROM inventory\n"
+						"  WHERE id = ANY($1::bigint[])\n"
+						"  ORDER BY id ASC\n"
+						"  FOR UPDATE\n"
+						")\n"
+						"UPDATE inventory i\n"
+						"SET qty = i.qty - req.qty\n"
+						"FROM unnest($1::bigint[], $2::int[]) AS req(id, qty)\n"
+						"WHERE i.id = req.id AND i.qty >= req.qty;\n"
+						"COMMIT;"
+					),
+					"fact": "`NOWAIT` báo lỗi ngay (`55P03: lock_not_available`) nếu dòng đang bị khoá (hợp với API cần fail-fast để user thử lại); `SKIP LOCKED` bỏ qua dòng đang bị khoá (hợp với worker/queue).",
+					"takeaway": "Sort `ORDER BY id` trong CTE `FOR UPDATE` trước khi UPDATE nhiều dòng; đặt `lock_timeout` để tránh pile-up.",
 				},
 				{
 					"tag": "Why-Not",
@@ -339,38 +372,141 @@ SPEC = {
 		},
 		{
 			"id": "pg_types_range",
-			"level": "mid",
-			"title": "TEXT vs VARCHAR, ENUM Trap & Range Types (Chống trùng lịch)",
+			"level": "adv",
+			"title": "Range Types (tstzrange) & EXCLUDE USING gist",
 			"steps": [
 				{
-					"tag": "Bẫy",
-					"heading": "TEXT vs VARCHAR(n) vs CHAR(n) & Bẫy ENUM",
-					"body": "Trong Postgres, `TEXT`, `VARCHAR` và `VARCHAR(n)` dùng CHUNG cấu trúc lưu trữ bên dưới -> **hiệu năng đọc/ghi bằng nhau 100%** (chỉ khác rule kiểm tra độ dài). Tránh `CHAR(n)` vì độn khoảng trắng thừa. Cẩn thận `ENUM`: thêm giá trị được nhưng **không thể xoá/đổi vị trí** dễ dàng -> dùng Lookup Table hoặc CHECK constraint linh hoạt hơn.",
-					"fact": "Nếu đổi `VARCHAR(50)` lên `VARCHAR(200)` trong Postgres, chỉ tốn ~1ms sửa metadata (không viết lại bảng!). Còn đổi từ `TEXT` hay `INT` sang `BIGINT` mới lock toàn bảng.",
-					"takeaway": "Ưu tiên `TEXT` + `CHECK (length(col) <= 200)` và Lookup Table thay cho `ENUM` nếu giá trị hay thay đổi.",
+					"tag": "Bản chất",
+					"heading": "tstzrange vs tsrange & Quy ước nửa mở [)",
+					"body": (
+						"1) `tstzrange` vs `tsrange`: Luôn ưu tiên `tstzrange` (lưu theo UTC `TIMESTAMPTZ`) để không lệch giờ khi server/client khác timezone hoặc đổi giờ mùa hè (DST); chỉ dùng `tsrange` khi cố tình lưu giờ địa phương thuần tuý.\n"
+						"2) Khoảng nửa mở `[)` (mặc định): `[10:00, 11:00)` bao gồm `10:00` nhưng KHÔNG gồm `11:00`. Nhờ vậy 2 lịch liên tiếp `[10:00, 11:00)` và `[11:00, 12:00)` chạm nhau ở `11:00` sẽ KHÔNG bị coi là trùng (`&&` trả về `false`)!\n"
+						"3) Ràng buộc toàn vẹn: Luôn thêm `CHECK (NOT isempty(during) AND lower(during) < upper(during))` (và `lower_inc(during) AND NOT upper_inc(during)` nếu muốn ép chuẩn `[)`)."
+					),
+					"code": (
+						"SELECT tstzrange('2026-05-01 10:00+07', '2026-05-01 11:00+07', '[)')\n"
+						"    && tstzrange('2026-05-01 11:00+07', '2026-05-01 12:00+07', '[)'); -- false!"
+					),
+					"takeaway": "Dùng `tstzrange` nửa mở `[)` để hai slot kề nhau không overlap và không lệch timezone.",
 				},
 				{
-					"tag": "Thực tế",
-					"heading": "Range Types (tsrange/daterange) + EXCLUDE USING gist",
-					"body": "Bài toán đặt phòng / đặt lịch: làm sao cấm 2 người đặt trùng khoảng thời gian của cùng 1 phòng dù gọi song song? Chỉ cần 1 constraint `EXCLUDE USING gist` với `tsrange` — Postgres khoá trùng ngay ở tầng Index, không cần code app check tay!",
-					"code": "CREATE EXTENSION btree_gist;\nALTER TABLE bookings ADD CONSTRAINT no_overlap\n  EXCLUDE USING gist (room_id WITH =, during WITH &&);",
-					"fact": "Toán tử `&&` kiểm tra hai khoảng thời gian có giao nhau (overlap) hay không — an toàn 100% trước Race Condition!",
-					"takeaway": "Dùng tsrange/daterange + EXCLUDE USING gist để chống double-booking ngay ở DB.",
+					"tag": "Staff/Principal",
+					"heading": "EXCLUDE USING gist + btree_gist + Partial WHERE",
+					"body": (
+						"1) Cần `CREATE EXTENSION btree_gist` vì mặc định GiST index không hỗ trợ toán tử `=` trên `BIGINT`/`UUID` (`room_id`).\n"
+						"2) Partial Exclusion (`WHERE (status <> 'cancelled')`): Chỉ kiểm tra trùng trên các booking còn hiệu lực! Nếu thiếu `WHERE`, đơn đã huỷ vẫn khoá cứng khung giờ mãi mãi.\n"
+						"3) 1 cột `during tstzrange` vs `(start_at, end_at)`: Dùng 1 cột `during` gọn hơn và tạo index trực tiếp; nếu app/ORM cần `start_at, end_at` riêng, dùng `GENERATED ALWAYS AS (tstzrange(start_at, end_at, '[)')) STORED` hoặc expression `tstzrange(start_at, end_at, '[)') WITH &&`."
+					),
+					"code": (
+						"CREATE EXTENSION IF NOT EXISTS btree_gist;\n"
+						"CREATE TABLE bookings (\n"
+						"  id BIGINT GENERATED ALWAYS AS IDENTITY PRIMARY KEY,\n"
+						"  room_id BIGINT NOT NULL,\n"
+						"  during tstzrange NOT NULL,\n"
+						"  status TEXT NOT NULL DEFAULT 'confirmed',\n"
+						"  CHECK (NOT isempty(during) AND lower(during) < upper(during)),\n"
+						"  EXCLUDE USING gist (room_id WITH =, during WITH &&)\n"
+						"    WHERE (status <> 'cancelled')\n"
+						");"
+					),
+					"fact": "PostgreSQL dùng GiST index lock ở tầng Storage Engine nên chống double-booking tuyệt đối 100% kể cả 1.000 request bắn song song; lỗi trả về là `23P01` (`exclusion_violation`).",
+					"takeaway": "`btree_gist` + `EXCLUDE USING gist ... WHERE (status <> 'cancelled')` chống double-booking ở tầng DB.",
+				},
+			],
+		},
+		{
+			"id": "pg_enum_lookup",
+			"level": "mid",
+			"title": "ENUM vs TEXT + CHECK vs Lookup Table + FK",
+			"steps": [
+				{
+					"tag": "So sánh DDL",
+					"heading": "Full DDL cả 3 phương án lưu tập giá trị cố định",
+					"body": (
+						"1) `CREATE TYPE ... AS ENUM`: Lưu gọn 4 bytes trên đĩa, có thứ tự nội bộ, nhưng schema cứng.\n"
+						"2) `TEXT + CHECK`: Lưu `varlena` bằng `VARCHAR`, kiểm tra qua `CHECK`, đổi rule không cần rewrite bảng.\n"
+						"3) `Lookup Table + FK`: Bảng danh mục riêng chứa `code` + metadata (`label_vi`, `sort_order`, `is_active`) nối qua `REFERENCES`."
+					),
+					"code": (
+						"-- 1) ENUM:\n"
+						"CREATE TYPE order_status AS ENUM ('pending', 'paid', 'cancelled');\n"
+						"CREATE TABLE orders_enum (id BIGINT PRIMARY KEY, status order_status NOT NULL);\n\n"
+						"-- 2) TEXT + CHECK:\n"
+						"CREATE TABLE orders_chk (\n"
+						"  id BIGINT PRIMARY KEY,\n"
+						"  status TEXT NOT NULL CHECK (status IN ('pending', 'paid', 'cancelled'))\n"
+						");\n\n"
+						"-- 3) Lookup Table + FK (kèm metadata):\n"
+						"CREATE TABLE order_statuses (\n"
+						"  code TEXT PRIMARY KEY,\n"
+						"  label_vi TEXT NOT NULL,\n"
+						"  sort_order SMALLINT NOT NULL,\n"
+						"  is_active BOOLEAN NOT NULL DEFAULT true\n"
+						");\n"
+						"CREATE TABLE orders_fk (\n"
+						"  id BIGINT PRIMARY KEY,\n"
+						"  status TEXT NOT NULL REFERENCES order_statuses(code)\n"
+						");"
+					),
+					"takeaway": "Cả 3 đều đảm bảo toàn vẹn dữ liệu ở DB, nhưng chi phí migration và khả năng chứa metadata khác hẳn nhau.",
+				},
+				{
+					"tag": "Trade-off",
+					"heading": "Migration Trade-off & Khi nào chọn cách nào?",
+					"body": (
+						"1) `ENUM`: Thêm giá trị (`ALTER TYPE ... ADD VALUE 'refunded'`) được, nhưng **KHÔNG thể xoá hoặc đổi thứ tự** giá trị trực tiếp mà phải tạo type mới + rewrite cột.\n"
+						"2) `TEXT + CHECK`: Thêm/bớt giá trị cực mượt bằng 2 bước `ADD CONSTRAINT ... NOT VALID` (~2ms lock) -> `VALIDATE CONSTRAINT` (không chặn đọc/ghi), phù hợp trạng thái code-driven ít đổi.\n"
+						"3) `Lookup Table + FK`: Thêm/tắt (`is_active = false`), đổi `label_vi` hiển thị UI, sắp xếp `sort_order` chỉ bằng `INSERT/UPDATE` dữ liệu — **0 DDL migration**! Nhược điểm duy nhất là tốn thêm 1 FK lookup/join nhỏ (thường nằm gọn trong cache)."
+					),
+					"fact": "Dùng `TEXT + CHECK` cho enum kỹ thuật cố định (như `currency`, `channel`); dùng `Lookup Table` khi UI cần `label_vi`, `sort_order`, `is_active` hoặc business hay thêm loại mới.",
+					"takeaway": "Tránh `ENUM` nếu giá trị có thể bị xoá/đổi; chọn `TEXT+CHECK` cho sự gọn nhẹ hoặc `Lookup Table` khi cần metadata.",
 				},
 			],
 		},
 		{
 			"id": "pg_search_cte",
-			"level": "mid",
-			"title": "Full-Text Search (tsvector), pg_trgm (ILIKE) & Recursive CTE",
+			"level": "adv",
+			"title": "Full-Text Search (tsvector, GIN), pg_trgm & Recursive CTE",
 			"steps": [
 				{
+					"tag": "Staff/Principal",
+					"heading": "tsvector Generated Column, websearch_to_tsquery & GIN vs GiST",
+					"body": (
+						"1) Generated Stored Column (PG 12+): Dùng `tsv tsvector GENERATED ALWAYS AS (...) STORED` để Postgres tự động tính và lưu `tsvector` mỗi khi INSERT/UPDATE — không cần viết Trigger bảo trì.\n"
+						"2) `websearch_to_tsquery`: Hỗ trợ cú pháp giống Google (`\"exact phrase\" -exclude OR other`) và **không bao giờ ném lỗi syntax** khi user gõ ký tự lạ (khác với `to_tsquery`).\n"
+						"3) `GIN` vs `GiST` cho FTS: `GIN` (Inverted Index) tìm kiếm nhanh gấp ~3x và chính xác 100%, nhưng INSERT/UPDATE chậm hơn (nên bật `fastupdate = on` mặc định). `GiST` ghi nhanh hơn và index nhỏ hơn với từ vựng rất loãng, nhưng là lossy index (phải recheck lại Heap -> chậm khi đọc)."
+					),
+					"code": (
+						"ALTER TABLE articles ADD COLUMN tsv tsvector\n"
+						"  GENERATED ALWAYS AS (\n"
+						"    setweight(to_tsvector('english', coalesce(title, '')), 'A') ||\n"
+						"    setweight(to_tsvector('english', coalesce(body, '')), 'B')\n"
+						"  ) STORED;\n"
+						"CREATE INDEX idx_articles_tsv ON articles USING gin (tsv);\n\n"
+						"SELECT id, title, ts_rank(tsv, q) AS rank\n"
+						"FROM articles, websearch_to_tsquery('english', '\"postgres lock\" -mysql') q\n"
+						"WHERE tsv @@ q ORDER BY rank DESC LIMIT 20;"
+					),
+					"takeaway": "Dùng `GENERATED ALWAYS ... STORED` + `GIN` + `websearch_to_tsquery` cho Full-Text Search chuẩn production.",
+				},
+				{
 					"tag": "Thực tế",
-					"heading": "Tìm kiếm nhanh không cần Elasticsearch: tsvector & pg_trgm",
-					"body": "Khi cần tìm kiếm văn bản có stemming (`running` -> `run`) và xếp hạng `ts_rank`, dùng `tsvector` + `tsquery` + GIN Index. Khi cần tìm kiếm mờ hoặc `ILIKE '%abc%'` (như tìm tên sản phẩm/email có wildcard ở đầu), bật extension `pg_trgm` + `GIN (col gin_trgm_ops)` để `ILIKE '%abc%'` chạy nhanh tính bằng ms!",
-					"code": "CREATE EXTENSION pg_trgm;\nCREATE INDEX idx_prod_name_trgm ON products USING gin (name gin_trgm_ops);\nSELECT * FROM products WHERE name ILIKE '%coffee%';",
-					"fact": "Bình thường `ILIKE '%coffee%'` luôn chạy Seq Scan dù có B-Tree! Chỉ `pg_trgm` + GIN mới index được wildcard ở đầu (`%...`).",
-					"takeaway": "Dùng tsvector+GIN cho Full-Text Search; dùng pg_trgm+GIN cho ILIKE '%...%' và fuzzy search.",
+					"heading": "pg_trgm (gin_trgm_ops): Tăng tốc ILIKE '%abc%' & Fuzzy Similarity",
+					"body": (
+						"1) Vì sao B-Tree bó tay với `ILIKE '%coffee%'`? B-Tree sắp xếp từ trái sang phải nên chỉ dùng được cho prefix (`LIKE 'coffee%'`); wildcard ở đầu `%` buộc Postgres chạy Seq Scan.\n"
+						"2) `pg_trgm` tách chuỗi thành các cụm 3 ký tự (trigram: `'  c'`, `' co'`, `'cof'`, ...) và đánh `GIN (name gin_trgm_ops)`. Nhờ vậy `ILIKE '%coffee%'`, regex `~*`, và tìm gần đúng `similarity(name, 'coffe')` / toán tử `%` đều chạy Index Scan tính bằng mili-giây!"
+					),
+					"code": (
+						"CREATE EXTENSION IF NOT EXISTS pg_trgm;\n"
+						"CREATE INDEX idx_prod_name_trgm ON products USING gin (name gin_trgm_ops);\n\n"
+						"-- Chạy Index Scan thay vì Seq Scan:\n"
+						"SELECT id, name, similarity(name, 'coffe') AS sim\n"
+						"FROM products\n"
+						"WHERE name ILIKE '%coffee%' OR name % 'coffe'\n"
+						"ORDER BY sim DESC LIMIT 10;"
+					),
+					"fact": "Lưu ý: Với chuỗi tìm kiếm quá ngắn (1–2 ký tự như `'%a%'`), `pg_trgm` không đủ trigram nên có thể fallback về Seq Scan.",
+					"takeaway": "Dùng `pg_trgm` + `gin_trgm_ops` cho `ILIKE '%...%'` và fuzzy search trước khi phải dựng Elasticsearch.",
 				},
 				{
 					"tag": "Nâng cao",
@@ -393,7 +529,14 @@ SPEC = {
 		{"id": "pgs7", "title": "NOT VALID + VALIDATE", "core": "Thêm constraint NOT VALID chỉ khoá metadata ~2ms, rồi VALIDATE không chặn đọc/ghi.", "analogy": "Dán biển 'kiểm tra xe mới vào cổng' ngay lập tức rồi mới đi rà xe đang đỗ trong bãi.", "one_liner": "Không bao giờ ADD CHECK/FK trực tiếp trên bảng lớn production; luôn đi 2 bước NOT VALID -> VALIDATE."},
 		{"id": "pgs8", "title": "HOT Update (Heap-Only Tuple)", "core": "Nếu UPDATE không sửa cột nằm trong Index và còn chỗ trong page, Postgres khỏi cần cập nhật Index!", "analogy": "Đổi nội dung trang sách nhưng số trang không đổi nên khỏi sửa Mục lục.", "one_liner": "Giảm Index thừa giúp kích hoạt HOT update, tăng mạnh throughput ghi."},
 		{"id": "pgs9", "title": "pg_trgm cho ILIKE '%abc%'", "core": "B-Tree bó tay với wildcard ở đầu ('%abc'); pg_trgm + GIN băm 3 ký tự để tìm siêu nhanh.", "analogy": "Thay vì đọc từ đầu tới cuối từng trang sách, tra chỉ mục theo cụm 3 chữ cái.", "one_liner": "Dùng pg_trgm + GIN cho tìm kiếm chứa chuỗi '%...%' trước khi nghĩ tới Elasticsearch."},
-		{"id": "pgs10", "title": "EXCLUDE USING gist", "core": "Ràng buộc chống chồng lấn khoảng thời gian (tsrange) ngay ở tầng DB Index.", "analogy": "Sổ đặt phòng tự khoá nét bút nếu giờ mới đè lên giờ đã có người đặt.", "one_liner": "Dùng tsrange + EXCLUDE USING gist chống double-booking không lo Race Condition."},
+		{"id": "pgs10", "title": "EXCLUDE USING gist (tstzrange [))", "core": "Cài btree_gist + tstzrange nửa mở [) + WHERE (status <> 'cancelled') để chặn overlap ngay ở GiST Index mà vẫn cho đặt sát giờ nhau.", "analogy": "Sổ đặt phòng chuẩn UTC tự khoá nét bút nếu khung giờ mới đè lên lịch chưa huỷ, nhưng 10h-11h và 11h-12h vẫn khớp khít.", "one_liner": "Dùng tstzrange [) + btree_gist + partial EXCLUDE USING gist để chống double-booking không lo Race Condition."},
+		{"id": "pgs11", "title": "Lock Ordering chống Deadlock", "core": "Sort khoá theo thứ tự tăng dần (SELECT id ... WHERE id = ANY($1) ORDER BY id FOR UPDATE) để Wait-For Graph thành DAG không chu trình.", "analogy": "Hai người cùng qua cầu hẹp: quy ước ai cầm số nhỏ bước lên trước thì không bao giờ đứng đối đầu kẹt cứng.", "one_liner": "Luôn khoá trước bằng CTE ORDER BY id FOR UPDATE thay vì tin vào thứ tự UPDATE ... WHERE id = ANY($1)."},
+		{"id": "pgs12", "title": "lock_timeout & NOWAIT vs SKIP LOCKED", "core": "lock_timeout chặn sập dây chuyền khi chờ lock; NOWAIT fail-fast ngay lỗi 55P03 cho API; SKIP LOCKED bỏ qua dòng bận cho worker.", "analogy": "Quán ăn hết bàn: NOWAIT là báo hết bàn ngay để khách đi quán khác, SKIP LOCKED là phục vụ bàn trống kế tiếp, lock_timeout là đứng chờ tối đa 2 giây rồi về.", "one_liner": "Production luôn set SET LOCAL lock_timeout; dùng NOWAIT cho API nhạy độ trễ và SKIP LOCKED cho job queue."},
+		{"id": "pgs13", "title": "tsvector Generated Column & GIN vs GiST", "core": "Dùng tsv tsvector GENERATED ALWAYS AS (...) STORED + websearch_to_tsquery + GIN (tra cứu nhanh 3x, chính xác; GiST ghi nhanh hơn nhưng lossy).", "analogy": "GIN là mục lục cuối sách liệt kê chính xác từng trang chứa từ khoá; GiST là bảng phân nhóm chương rộng hơn nên đọc xong phải lật lại kiểm tra.", "one_liner": "Full-Text Search chuẩn Postgres: Generated Stored tsvector + GIN + websearch_to_tsquery để không lo crash syntax."},
+		{"id": "pgs14", "title": "ENUM vs TEXT+CHECK vs Lookup Table", "core": "ENUM không xoá giá trị được; TEXT+CHECK đổi rule không lock bằng NOT VALID -> VALIDATE; Lookup Table + FK chứa metadata (label_vi, sort_order, is_active).", "analogy": "ENUM như đúc khuôn bê tông, TEXT+CHECK như bảng nội quy thay được tờ giấy, Lookup Table như danh bạ có kèm tên hiển thị và nút bật/tắt.", "one_liner": "Chọn TEXT+CHECK cho enum kỹ thuật ít đổi và Lookup Table + FK khi cần label_vi, sort_order hoặc is_active."},
+		{"id": "pgs15", "title": "Sargable Predicate (Đừng bọc hàm lên cột)", "core": "Viết WHERE created_at >= '2026-01-01' AND created_at < '2026-02-01' thay vì WHERE DATE(created_at) = ... để B-Tree dùng được Index Range Scan.", "analogy": "Tra từ điển theo chữ cái đầu 'A' (Sargable) nhanh hơn nhiều việc đọc từng từ để đếm xem từ nào có đúng 5 chữ cái.", "one_liner": "Giữ nguyên cột index một mình một vế; mọi phép tính/ép kiểu phải đẩy sang vế hằng số."},
+		{"id": "pgs16", "title": "Prepared Statement Generic Plan Trap", "core": "5 lần đầu Postgres tạo Custom Plan theo tham số; từ lần 6 nếu chi phí tương đương nó chuyển sang Generic Plan -> cột lệch (skewed) dễ bị Seq Scan.", "analogy": "5 lần đầu đi đường tắt riêng cho từng khách, lần thứ 6 tài xế chọn luôn quốc lộ dùng chung dù đang chở đơn hẻm nhỏ.", "one_liner": "Với cột dữ liệu lệch nặng (99% PAID, 0.1% FAILED), dùng Partial Index hoặc plan_cache_mode = force_custom_plan."},
+		{"id": "pgs17", "title": "Atomic UPDATE chống Oversell", "core": "Gộp kiểm tra và trừ vào 1 lệnh: UPDATE inventory SET qty = qty - $2 WHERE id = $1 AND qty >= $2 RETURNING qty (kèm CHECK qty >= 0).", "analogy": "Thay vì hỏi thủ kho còn hàng không rồi mới chạy ra lấy, đưa phiếu ghi thẳng 'nếu còn đủ N cái thì trừ luôn và báo số dư'.", "one_liner": "Tuyệt đối không SELECT qty rồi UPDATE ở Read Committed; dùng Atomic UPDATE ... WHERE qty >= $2 RETURNING."},
 	],
 	"twists": [
 		{
@@ -910,6 +1053,548 @@ SPEC = {
 			),
 			"senior": "Dùng `TEXT` kèm `CHECK (length(code) <= 50)` (dễ đổi giới hạn độ dài bằng `NOT VALID` -> `VALIDATE` không cần rewrite/lock bảng như thu hẹp `VARCHAR`).",
 			"exception": "Khi cần tuân thủ chuẩn SQL đa DBMS (hoặc ORM yêu cầu rõ `VARCHAR(n)`).",
+		},
+	],
+	"topic_drills": [
+		{
+			"id": "drill_index_sargable",
+			"title": "Index & Sargable / Composite / Partial",
+			"summary": "Tối ưu B-Tree, tránh bọc hàm làm mất Index, chọn thứ tự cột Composite, INCLUDE và Partial Index.",
+			"questions": [
+				{
+					"id": "pgdr_1_1",
+					"q": "Truy vấn nào sau đây tận dụng được B-Tree index `idx_orders_created_at (created_at)` (Sargable) mà không ép Postgres chạy Seq Scan?",
+					"code": "CREATE INDEX idx_orders_created_at ON orders (created_at);",
+					"options": [
+						"WHERE created_at >= TIMESTAMPTZ '2026-05-01 00:00+07' AND created_at < TIMESTAMPTZ '2026-06-01 00:00+07'",
+						"WHERE DATE(created_at AT TIME ZONE 'Asia/Ho_Chi_Minh') BETWEEN '2026-05-01' AND '2026-05-31'",
+						"WHERE EXTRACT(YEAR FROM created_at) = 2026 AND EXTRACT(MONTH FROM created_at) = 5",
+						"WHERE to_char(created_at, 'YYYY-MM') = '2026-05'",
+					],
+					"answer": 0,
+					"explain": "Bọc hàm `DATE()`, `EXTRACT()`, `to_char()` lên cột `created_at` phá vỡ tính Sargable khiến B-Tree không dùng được (trừ khi có expression index khớp y hệt). So sánh khoảng nửa mở `>=` và `<` giữ nguyên cột `created_at` nên dùng Index Range Scan.",
+				},
+				{
+					"id": "pgdr_1_2",
+					"q": "Bảng `orders (user_id, status, created_at, total_amount)` thường xuyên chạy truy vấn dưới đây. Composite + Covering Index nào tối ưu nhất?",
+					"code": "SELECT id, total_amount FROM orders\nWHERE user_id = $1 AND status = 'PAID'\nORDER BY created_at DESC LIMIT 20;",
+					"options": [
+						"CREATE INDEX idx_o ON orders (user_id, status, created_at DESC) INCLUDE (id, total_amount);",
+						"CREATE INDEX idx_o ON orders (created_at DESC, user_id, status);",
+						"CREATE INDEX idx_o ON orders (user_id, created_at DESC, status, total_amount);",
+						"CREATE INDEX idx_o ON orders (status, created_at DESC) INCLUDE (user_id);",
+					],
+					"answer": 0,
+					"explain": "Quy tắc Equality trước (`user_id`, `status`), Range/Sort sau (`created_at DESC`), còn cột chỉ nằm ở `SELECT` (`id`, `total_amount`) đẩy vào `INCLUDE` để đạt Index-Only Scan mà không phình key ở branch nodes.",
+				},
+				{
+					"id": "pgdr_1_3",
+					"q": "Bảng `jobs` có 50 triệu dòng: 99.9% là `'DONE'`, chỉ ~5.000 dòng là `'PENDING'` cần worker quét mỗi giây. Giải pháp Index chuẩn Staff là gì?",
+					"options": [
+						"Partial Index: CREATE INDEX idx_jobs_pending ON jobs (created_at) WHERE status = 'PENDING';",
+						"B-Tree Index thường trên (status, created_at) cho cả 50 triệu dòng",
+						"Hash Index trên cột status",
+						"BRIN Index trên cột status",
+					],
+					"answer": 0,
+					"explain": "Partial Index chỉ lưu ~5.000 dòng `'PENDING'`, kích thước vài trăm KB nằm gọn trong RAM `shared_buffers`, lại KHÔNG bị cập nhật khi job chuyển sang `'DONE'` (giảm write amplification và giúp kích hoạt HOT update khi sửa payload).",
+				},
+				{
+					"id": "pgdr_1_4",
+					"q": "Vì sao câu truy vấn `WHERE lower(email) = 'an@example.com'` vẫn chạy Seq Scan dù cột `email` đã có `UNIQUE INDEX`?",
+					"options": [
+						"B-Tree trên `email` lưu chuỗi nguyên bản có phân biệt hoa/thường, không khớp biểu thức `lower(email)`",
+						"UNIQUE INDEX không hỗ trợ toán tử `=` với chuỗi",
+						"Postgres tự động bỏ qua index khi dùng chữ thường",
+						"Cần chạy `VACUUM FULL` mới kích hoạt được index",
+					],
+					"answer": 0,
+					"explain": "Muốn dùng index cho `lower(email)`, phải tạo Expression Index `CREATE UNIQUE INDEX idx_users_email_lower ON users (lower(email));` hoặc dùng kiểu `CITEXT` / case-insensitive ICU collation.",
+				},
+				{
+					"id": "pgdr_1_5",
+					"q": "Khi chạy `EXPLAIN (ANALYZE, BUFFERS)`, thấy `Index Only Scan` nhưng `Heap Fetches: 150000` (chậm gần bằng Index Scan). Nguyên nhân gốc là gì?",
+					"options": [
+						"Visibility Map chưa đánh dấu các page là `all-visible` vì bảng chưa được `VACUUM` kịp sau nhiều lần UPDATE/INSERT",
+						"Index bị hỏng cấu trúc cần `DROP INDEX`",
+						"`shared_buffers` quá lớn nên Postgres đọc nhầm Heap",
+						"Do chưa có `ORDER BY` trong câu SELECT",
+					],
+					"answer": 0,
+					"explain": "Index-Only Scan chỉ bỏ qua Heap khi Visibility Map xác nhận mọi tuple trong page đều visible với mọi transaction. Nếu page bị dirty do ghi nhiều mà Autovacuum chưa quét kịp, Postgres buộc phải nhảy vào Heap kiểm tra `xmin/xmax` (`Heap Fetches` tăng vọt).",
+				},
+			],
+		},
+		{
+			"id": "drill_fts_trgm",
+			"title": "Full-Text Search (tsvector, GIN, pg_trgm)",
+			"summary": "Thiết kế search trong Postgres: Generated tsvector, websearch_to_tsquery, GIN vs GiST và pg_trgm cho ILIKE '%...%'.",
+			"questions": [
+				{
+					"id": "pgdr_2_1",
+					"q": "Khi nhận chuỗi tìm kiếm trực tiếp từ ô search của user cuối (có thể gõ ngoặc kép, dấu trừ, ký tự đặc biệt), hàm chuyển đổi tsquery nào an toàn nhất?",
+					"options": [
+						"websearch_to_tsquery('english', $1)",
+						"to_tsquery('english', $1)",
+						"phraseto_tsquery('english', $1) nối chuỗi bằng ||",
+						"Ép kiểu trực tiếp $1::tsquery",
+					],
+					"answer": 0,
+					"explain": "`to_tsquery` và `::tsquery` đòi hỏi cú pháp boolean nghiêm ngặt (`&`, `|`, `!`) — user gõ dấu cách hoặc ký tự lạ sẽ ném lỗi syntax 42601. `websearch_to_tsquery` hỗ trợ cú pháp Google (`\"cụm từ\" -loại_trừ OR ...`) và không bao giờ lỗi syntax.",
+				},
+				{
+					"id": "pgdr_2_2",
+					"q": "Cách chuẩn nhất từ PostgreSQL 12+ để cột `tsv` luôn đồng bộ với `title` và `body` mà không cần viết Trigger thủ công là gì?",
+					"code": "ALTER TABLE docs ADD COLUMN tsv tsvector ...",
+					"options": [
+						"GENERATED ALWAYS AS (setweight(to_tsvector('english', coalesce(title,'')), 'A') || setweight(to_tsvector('english', coalesce(body,'')), 'B')) STORED",
+						"GENERATED ALWAYS AS (...) VIRTUAL",
+						"DEFAULT to_tsvector('english', title || ' ' || body)",
+						"Tạo Expression Index nhưng không có cột `tsv`, rồi gọi `to_tsvector` mà không cần `coalesce`",
+					],
+					"answer": 0,
+					"explain": "Postgres hỗ trợ `GENERATED ALWAYS AS (...) STORED` cho cột `tsvector` (bắt buộc dùng `coalesce` để tránh NULL nuốt toàn bộ chuỗi khi nối `||`), tự động cập nhật khi INSERT/UPDATE và đánh `GIN (tsv)` trực tiếp.",
+				},
+				{
+					"id": "pgdr_2_3",
+					"q": "So sánh `GIN` và `GiST` index cho Full-Text Search (`tsvector`) trong Postgres, phát biểu nào ĐÚNG?",
+					"options": [
+						"GIN tra cứu nhanh hơn ~3x và chính xác 100%, nhưng INSERT/UPDATE chậm hơn; GiST cập nhật nhanh hơn nhưng là lossy index (phải recheck Heap)",
+						"GiST luôn tìm kiếm nhanh hơn GIN ở mọi bảng lớn",
+						"GIN chỉ dùng được cho `pg_trgm`, không dùng được cho `tsvector`",
+						"GiST không hỗ trợ xếp hạng `ts_rank`",
+					],
+					"answer": 0,
+					"explain": "GIN (Generalized Inverted Index) lưu trực tiếp danh sách TID theo từng lexeme nên lookup rất nhanh và không có false positive. GiST băm chữ ký (signature) cố định nên có thể va chạm (lossy), buộc Postgres recheck lại Heap.",
+				},
+				{
+					"id": "pgdr_2_4",
+					"q": "Truy vấn `SELECT * FROM products WHERE name ILIKE '%arabica%'` đang Seq Scan. Index nào giải quyết triệt để mà không cần sửa câu SQL?",
+					"options": [
+						"CREATE EXTENSION pg_trgm; CREATE INDEX idx_p_trgm ON products USING gin (name gin_trgm_ops);",
+						"CREATE INDEX idx_p_btree ON products (lower(name) text_pattern_ops);",
+						"CREATE INDEX idx_p_fts ON products USING gin (to_tsvector('simple', name));",
+						"CREATE INDEX idx_p_hash ON products USING hash (name);",
+					],
+					"answer": 0,
+					"explain": "`text_pattern_ops` chỉ hỗ trợ prefix (`LIKE 'arabica%'`), bó tay trước wildcard `%` ở đầu. `tsvector` tìm theo từ (token), không khớp chuỗi con bất kỳ giữa từ. Chỉ `pg_trgm` (`gin_trgm_ops`) băm trigram 3 ký tự mới index được `ILIKE '%arabica%'`.",
+				},
+				{
+					"id": "pgdr_2_5",
+					"q": "Khi dùng `pg_trgm`, tại sao câu `WHERE name ILIKE '%a%'` vẫn bị Seq Scan dù đã có `gin_trgm_ops`?",
+					"options": [
+						"Chuỗi tìm kiếm chỉ có 1 ký tự nên không tạo được trigram (3 ký tự) có tính chọn lọc để tra GIN index",
+						"Toán tử `ILIKE` không hỗ trợ 1 ký tự",
+						"`pg_trgm` chỉ hoạt động với `LIKE` phân biệt hoa thường",
+						"Cần bật `SET enable_seqscan = off` vĩnh viễn trên production",
+					],
+					"answer": 0,
+					"explain": "`pg_trgm` tách chuỗi thành các cụm 3 ký tự (trigram). Với mẫu quá ngắn (1–2 ký tự) hoặc toàn ký tự phổ biến, index không trích xuất được trigram đủ chọn lọc nên Planner chọn Seq Scan.",
+				},
+			],
+		},
+		{
+			"id": "drill_range_exclude",
+			"title": "Range Types & EXCLUDE USING gist",
+			"summary": "Chống trùng lịch bằng tstzrange [), btree_gist, partial EXCLUDE và các CHECK toàn vẹn.",
+			"questions": [
+				{
+					"id": "pgdr_3_1",
+					"q": "Tại sao thiết kế bảng `bookings` nên dùng `tstzrange` chuẩn nửa mở `'[)'` thay vì khoảng đóng `'[]'`?",
+					"code": "during tstzrange NOT NULL -- mặc định '[)'",
+					"options": [
+						"Để hai lịch liên tiếp `[10:00, 11:00)` và `[11:00, 12:00)` chạm nhau ở 11:00 không bị tính là overlap (`&&` = false)",
+						"Vì Postgres không hỗ trợ kiểu khoảng đóng `'[]'` cho `tstzrange`",
+						"Khoảng nửa mở `'[)'` chiếm ít dung lượng đĩa hơn một nửa so với `'[]'`",
+						"Để tự động chuyển đổi múi giờ sang `tsrange`",
+					],
+					"answer": 0,
+					"explain": "Với khoảng đóng `[10:00, 11:00]` và `[11:00, 12:00]`, điểm `11:00` thuộc cả hai khoảng nên `&&` trả về `true` (báo trùng). Khoảng nửa mở `[)` bao gồm đầu mút trái, loại trừ đầu mút phải nên hai ca liên tiếp khớp khít.",
+				},
+				{
+					"id": "pgdr_3_2",
+					"q": "Khi tạo `EXCLUDE USING gist (room_id WITH =, during WITH &&)`, Postgres báo lỗi `data type bigint has no default operator class for access method \"gist\"`. Thiếu gì?",
+					"options": [
+						"Chưa cài `CREATE EXTENSION btree_gist;`",
+						"Phải đổi `room_id` sang kiểu `TEXT`",
+						"Phải đổi `USING gist` thành `USING gin`",
+						"Thiếu `PRIMARY KEY` trên `room_id`",
+					],
+					"answer": 0,
+					"explain": "Mặc định GiST không có operator class cho các kiểu vô hướng như `BIGINT`, `INT`, `UUID`, `TEXT` với toán tử `=`. Extension `btree_gist` bổ sung các operator class đó để ghép chung với `tstzrange` trong 1 GiST index.",
+				},
+				{
+					"id": "pgdr_3_3",
+					"q": "Chuyện gì xảy ra nếu viết `EXCLUDE USING gist (room_id WITH =, during WITH &&)` mà QUÊN điều kiện `WHERE (status <> 'cancelled')`?",
+					"options": [
+						"Đơn đặt phòng đã huỷ (`cancelled`) vẫn giữ chặt khung giờ trong GiST index, không ai đặt lại được giờ đó",
+						"Postgres tự động bỏ qua các dòng có `status = 'cancelled'`",
+						"Constraint không thể tạo được nếu bảng có cột `status`",
+						"Chỉ ảnh hưởng khi chạy `SELECT`, không ảnh hưởng `INSERT`",
+					],
+					"answer": 0,
+					"explain": "Partial Exclusion Constraint (`WHERE (status <> 'cancelled')`) giúp loại bỏ các booking đã huỷ khỏi GiST index, cho phép người khác đặt lại khung giờ đó mà vẫn lưu lịch sử đơn huỷ.",
+				},
+				{
+					"id": "pgdr_3_4",
+					"q": "CHECK constraint nào bắt buộc nên đi kèm cột `during tstzrange` để tránh dữ liệu rác (`empty` hoặc đầu >= cuối)?",
+					"options": [
+						"CHECK (NOT isempty(during) AND lower(during) < upper(during))",
+						"CHECK (during IS NOT NULL AND length(during) > 0)",
+						"CHECK (lower(during) <= upper(during))",
+						"CHECK (during && tstzrange(now(), now()))",
+					],
+					"answer": 0,
+					"explain": "Trong Postgres, `'empty'::tstzrange` là một giá trị hợp lệ nhưng không có ý nghĩa đặt lịch, và `tstzrange(t1, t1, '[]')` có `lower = upper`. `NOT isempty(during) AND lower(during) < upper(during)` chặn cả hai trường hợp này.",
+				},
+				{
+					"id": "pgdr_3_5",
+					"q": "Nếu legacy API bắt buộc bảng có 2 cột `start_at TIMESTAMPTZ, end_at TIMESTAMPTZ` nhưng vẫn muốn chống overlap bằng `EXCLUDE USING gist`, cách nào sạch nhất?",
+					"options": [
+						"Thêm cột `during tstzrange GENERATED ALWAYS AS (tstzrange(start_at, end_at, '[)')) STORED` (hoặc dùng biểu thức `tstzrange(start_at, end_at, '[)') WITH &&` trực tiếp trong `EXCLUDE`)",
+						"Viết `BEFORE INSERT` trigger dùng `SELECT COUNT(*)` kiểm tra trùng",
+						"Đặt `UNIQUE (room_id, start_at, end_at)`",
+						"Kiểm tra trùng ở tầng Application bằng Redis lock",
+					],
+					"answer": 0,
+					"explain": "Trigger `SELECT COUNT(*)` bị Race Condition ở Read Committed; `UNIQUE (room_id, start_at, end_at)` không chặn được các khoảng giao nhau một phần (`10:00-12:00` vs `11:00-13:00`). Dùng expression hoặc Generated Stored Column `tstzrange` + `EXCLUDE USING gist` an toàn tuyệt đối.",
+				},
+			],
+		},
+		{
+			"id": "drill_enum_constraints",
+			"title": "Constraints & ENUM vs CHECK vs Lookup",
+			"summary": "Chọn giữa ENUM, TEXT + CHECK và Lookup Table + FK; thêm constraint zero-downtime bằng NOT VALID.",
+			"questions": [
+				{
+					"id": "pgdr_4_1",
+					"q": "Nhược điểm lớn nhất của `CREATE TYPE status_enum AS ENUM (...)` khi vận hành sản phẩm dài hạn là gì?",
+					"options": [
+						"Không thể xoá (DROP) hoặc đổi thứ tự 1 giá trị ENUM trực tiếp; muốn bỏ phải tạo type mới và rewrite bảng",
+						"ENUM tốn 64 bytes cho mỗi dòng nên rất nặng",
+						"ENUM không thể đánh Index B-Tree được",
+						"ENUM không hỗ trợ giá trị `NOT NULL`",
+					],
+					"answer": 0,
+					"explain": "ENUM lưu gọn 4 bytes và đánh index bình thường, nhưng Postgres không hỗ trợ `ALTER TYPE ... DROP VALUE`. Khi business bỏ trạng thái cũ, migration rất cồng kềnh.",
+				},
+				{
+					"id": "pgdr_4_2",
+					"q": "Khi nào nên chọn **Lookup Table + FK** (`order_statuses(code, label_vi, sort_order, is_active)`) thay vì `TEXT + CHECK`?",
+					"options": [
+						"Khi cần gắn metadata (`label_vi`, `sort_order`, `is_active`) cho UI/API hoặc thêm trạng thái mới bằng DML (`INSERT`) không cần chạy DDL migration",
+						"Khi bảng `orders` cần tiết kiệm 1 phép JOIN trong mọi câu SELECT *",
+						"Khi danh sách giá trị là hằng số kỹ thuật vĩnh viễn không bao giờ đổi",
+						"Vì `TEXT + CHECK` không thể kiểm tra tính hợp lệ lúc `INSERT`",
+					],
+					"answer": 0,
+					"explain": "Lookup Table biến việc thêm/ẩn trạng thái (`is_active = false`), đổi nhãn hiển thị (`label_vi`), đổi thứ tự (`sort_order`) thành thao tác dữ liệu thuần tuý (0 DDL migration, 0 lock bảng lớn).",
+				},
+				{
+					"id": "pgdr_4_3",
+					"q": "Muốn thêm `CHECK (amount > 0)` lên bảng `payments` 100 triệu dòng ở production mà KHÔNG chặn đọc/ghi, thứ tự lệnh đúng là gì?",
+					"options": [
+						"1) `ALTER TABLE ... ADD CONSTRAINT chk_amt CHECK (amount > 0) NOT VALID;`  2) `ALTER TABLE ... VALIDATE CONSTRAINT chk_amt;`",
+						"1) `ALTER TABLE ... ADD CONSTRAINT chk_amt CHECK (amount > 0);` trực tiếp",
+						"1) `LOCK TABLE payments IN SHARE MODE;`  2) `ADD CONSTRAINT`",
+						"Dùng `CREATE INDEX CONCURRENTLY` cho constraint `CHECK`",
+					],
+					"answer": 0,
+					"explain": "`ADD CONSTRAINT ... CHECK` trực tiếp lấy `ACCESS EXCLUSIVE` lock và quét toàn bảng 100 triệu dòng -> sập API. Tách 2 bước: `NOT VALID` chỉ giữ lock ~2ms để áp dụng cho dòng ghi mới, sau đó `VALIDATE CONSTRAINT` chỉ cần `SHARE UPDATE EXCLUSIVE` lock nên không chặn SELECT/INSERT/UPDATE.",
+				},
+				{
+					"id": "pgdr_4_4",
+					"q": "So sánh `TEXT` và `VARCHAR(255)` trong PostgreSQL, nhận định nào chính xác?",
+					"options": [
+						"Cả hai dùng chung cấu trúc `varlena` bên dưới nên tốc độ đọc/ghi bằng nhau; `TEXT + CHECK (length(col) <= 255)` dễ nới độ dài hơn",
+						"`VARCHAR(255)` luôn nhanh hơn `TEXT` vì cấp phát cố định 255 bytes trong RAM",
+						"`TEXT` luôn bị đẩy ra TOAST ngoài bảng dù chuỗi chỉ dài 10 ký tự",
+						"`VARCHAR(255)` có thể đánh B-Tree còn `TEXT` thì không",
+					],
+					"answer": 0,
+					"explain": "Trong Postgres, `TEXT` và `VARCHAR(n)` đều dùng `varlena` (chỉ lưu đúng độ dài thực + header, chỉ đẩy sang TOAST khi vượt ngưỡng ~2KB). Dùng `TEXT` + `CHECK` dễ nới/đổi rule bằng `NOT VALID` -> `VALIDATE`.",
+				},
+				{
+					"id": "pgdr_4_5",
+					"q": "Một cột `phone TEXT` cho phép `NULL` nhưng nếu khác `NULL` thì không được trùng nhau. Cách ràng buộc nào chuẩn xác?",
+					"options": [
+						"`UNIQUE (phone)` (hoặc `CREATE UNIQUE INDEX CONCURRENTLY idx_phone ON users (phone) WHERE phone IS NOT NULL;`)",
+						"`CHECK (phone IS UNIQUE)`",
+						"`PRIMARY KEY (phone)`",
+						"Dùng `EXCLUDE USING btree (phone WITH =)`",
+					],
+					"answer": 0,
+					"explain": "Trong SQL chuẩn và Postgres, `UNIQUE` mặc định coi các giá trị `NULL` là khác nhau (`NULLS DISTINCT`), nên nhiều dòng có `phone IS NULL` vẫn hợp lệ. Dùng Partial Unique Index `WHERE phone IS NOT NULL` còn giúp index nhỏ hơn hẳn nếu đa số user chưa có SĐT.",
+				},
+			],
+		},
+		{
+			"id": "drill_cte_plans",
+			"title": "CTE, Subquery & Query Plans",
+			"summary": "CTE inlining (PG 12+) vs MATERIALIZED, NOT IN null trap, Generic vs Custom Plan & 3 thuật toán Join.",
+			"questions": [
+				{
+					"id": "pgdr_5_1",
+					"q": "Từ PostgreSQL 12+, hành vi mặc định của CTE (`WITH x AS (...)`) khi được tham chiếu 1 lần và không có side-effect là gì?",
+					"options": [
+						"Planner tự động inline (gộp) CTE vào query chính để đẩy `WHERE`/`LIMIT` xuống và dùng Index, trừ khi ghi rõ `AS MATERIALIZED`",
+						"CTE luôn tạo bảng tạm trên đĩa (temp table) và chặn tối ưu hoá",
+						"CTE luôn thực thi song song trên nhiều worker bất kể kích thước",
+						"CTE chỉ chạy được trong `SELECT`, không dùng được với `UPDATE`/`DELETE`",
+					],
+					"answer": 0,
+					"explain": "Trước PG 12, CTE là optimization fence (luôn materialize). Từ PG 12+, CTE không có side-effect và được gọi 1 lần sẽ được inline mặc định; ta dùng `AS MATERIALIZED` khi cố tình muốn tính 1 lần hoặc chặn pushdown.",
+				},
+				{
+					"id": "pgdr_5_2",
+					"q": "Tại sao `SELECT * FROM users WHERE id NOT IN (SELECT user_id FROM banned_users)` trả về **0 dòng** dù bảng `users` có 1 triệu người?",
+					"options": [
+						"Bảng `banned_users` có ít nhất 1 dòng `user_id IS NULL`; trong logic 3 giá trị, `id NOT IN (1, NULL)` luôn trả về `UNKNOWN`",
+						"`NOT IN` chỉ hoạt động với cột `TEXT`, không chạy với `BIGINT`",
+						"Postgres giới hạn `NOT IN` tối đa 1.000 phần tử",
+						"Thiếu `ORDER BY` trong subquery",
+					],
+					"answer": 0,
+					"explain": "`x NOT IN (a, NULL)` tương đương `x <> a AND x <> NULL`, mà `x <> NULL` là `UNKNOWN` -> toàn bộ biểu thức `WHERE` thành `UNKNOWN` nên không dòng nào lọt qua. Luôn thay bằng `NOT EXISTS (...)` hoặc lọc `WHERE user_id IS NOT NULL`.",
+				},
+				{
+					"id": "pgdr_5_3",
+					"q": "Prepared Statement chạy 5 lần đầu 2ms (`Index Scan`), tới lần thứ 6 bỗng chậm 800ms (`Seq Scan`). Chuyện gì đã xảy ra?",
+					"options": [
+						"Lần 6 Postgres chuyển từ Custom Plan sang Generic Plan; cột bị lệch dữ liệu (skewed) khiến Generic Plan ước lượng chọn Seq Scan",
+						"Từ lần 6 Postgres tự động xoá Index khỏi RAM",
+						"Autovacuum chạy đúng vào lần thứ 6",
+						"Connection bị chuyển sang Read Replica",
+					],
+					"answer": 0,
+					"explain": "5 lần đầu dùng Custom Plan theo giá trị tham số cụ thể; từ lần 6 nếu chi phí ước lượng tương đương, Postgres chuyển sang Generic Plan. Với cột lệch nặng (99% `'PAID'`, 0.1% `'FAILED'`), dùng Partial Index hoặc `plan_cache_mode = force_custom_plan`.",
+				},
+				{
+					"id": "pgdr_5_4",
+					"q": "Trong `EXPLAIN (ANALYZE, BUFFERS)`, thuật toán Join nào phù hợp nhất khi nối 1 bảng nhỏ (100 dòng sau lọc) với 1 bảng lớn (50 triệu dòng có Index trên cột join)?",
+					"options": [
+						"Nested Loop Join (outer 100 dòng, inner Index Scan)",
+						"Hash Join build hash table cho cả bảng 50 triệu dòng",
+						"Merge Join sort cả 2 bảng từ đầu",
+						"Cross Join rồi lọc ở bước cuối",
+					],
+					"answer": 0,
+					"explain": "Nested Loop cực nhanh khi tập outer nhỏ và inner có Index (chỉ 100 lần tra B-Tree O(log N)). Hash Join hợp khi nối 2 tập vừa/lớn không có index; Merge Join hợp khi cả 2 đầu đã được sort sẵn (ví dụ qua Index).",
+				},
+				{
+					"id": "pgdr_5_5",
+					"q": "Trong `WITH RECURSIVE` duyệt cây danh mục, làm sao chống vòng lặp vô tận nếu dữ liệu bị lỗi A -> B -> A?",
+					"options": [
+						"Thêm điều kiện dừng `WHERE depth < 20` hoặc dùng mệnh đề `CYCLE id SET is_cycle USING path` (PG 14+)",
+						"Đặt `LIMIT 20` ở câu `SELECT` bên ngoài CTE",
+						"Dùng `UNION` thay cho `UNION ALL` là đủ trong mọi trường hợp",
+						"Postgres tự phát hiện vòng lặp và dừng sau 3 bước",
+					],
+					"answer": 0,
+					"explain": "Cẩn thận: nếu `depth` tăng mãi hoặc đường đi tạo chu trình, thêm `depth < 20` hoặc `CYCLE` (PG 14+) để cắt nhánh đệ quy ngay trong recursive term.",
+				},
+			],
+		},
+		{
+			"id": "drill_isolation_mvcc",
+			"title": "Isolation Levels & MVCC Anomalies",
+			"summary": "Read Committed vs Repeatable Read vs Serializable, Lost Update, Write Skew & Vacuum xmin pinning.",
+			"questions": [
+				{
+					"id": "pgdr_6_1",
+					"q": "Ở mức mặc định **Read Committed**, 2 transaction chạy song song: đọc `balance = 100`, mỗi bên tự cộng thêm 50 ở app rồi `UPDATE SET balance = 150`. Kết quả là 150 thay vì 200. Đây là lỗi gì?",
+					"options": [
+						"Lost Update (cập nhật bị mất)",
+						"Dirty Read (đọc dữ liệu chưa commit)",
+						"Write Skew (lệch ghi trên 2 dòng khác nhau)",
+						"Phantom Read trong cùng 1 câu SELECT",
+					],
+					"answer": 0,
+					"explain": "Read Committed không cho phép Dirty Read, nhưng mỗi câu lệnh lấy snapshot mới nên 2 tx đọc cùng `100` và ghi đè lên nhau -> Lost Update. Giải pháp: `SET balance = balance + 50` hoặc `SELECT ... FOR UPDATE` hoặc `Repeatable Read`.",
+				},
+				{
+					"id": "pgdr_6_2",
+					"q": "Nếu đổi sang **Repeatable Read**, khi Tx1 và Tx2 cùng sửa **CÙNG 1 DÒNG** (Tx1 commit trước), điều gì xảy ra với Tx2?",
+					"options": [
+						"Tx2 bị abort với lỗi `ERROR: could not serialize access due to concurrent update` (SQLSTATE 40001) và app phải retry",
+						"Tx2 âm thầm ghi đè kết quả của Tx1",
+						"Tx2 tự động chạy lại câu UPDATE với giá trị mới của Tx1",
+						"Postgres trả về `0 rows updated` mà không báo lỗi",
+					],
+					"answer": 0,
+					"explain": "Ở Repeatable Read, Postgres dùng First-Committer-Wins cho row update: thấy dòng đã bị tx khác sửa sau thời điểm snapshot của Tx2 thì lập tức abort Tx2 với mã `40001` (`serialization_failure`).",
+				},
+				{
+					"id": "pgdr_6_3",
+					"q": "Quy định bệnh viện: luôn phải có ít nhất 1 bác sĩ trực. Hiện có A và B cùng trực. Tx1 rút A nghỉ (sau khi check thấy còn B); đồng thời Tx2 rút B nghỉ (sau khi check thấy còn A). Mức **Repeatable Read** có chặn được lỗi này không?",
+					"options": [
+						"Không! Đây là **Write Skew** trên 2 dòng khác nhau; chỉ **Serializable** (SSI) hoặc khoá chung (ví dụ khoá bảng/dòng ca trực `FOR UPDATE`) mới chặn được",
+						"Có, Repeatable Read chặn mọi bất thường kể cả Write Skew",
+						"Có, vì MVCC tự khoá toàn bảng khi có `COUNT(*)`",
+						"Không cần Serializable, chỉ cần đổi sang Read Committed là hết",
+					],
+					"answer": 0,
+					"explain": "Repeatable Read chỉ phát hiện xung đột khi 2 tx ghi vào CÙNG 1 dòng. Ở Write Skew, Tx1 sửa dòng A còn Tx2 sửa dòng B nên cả hai đều commit trót lọt -> mất sạch bác sĩ trực! Dùng `ISOLATION LEVEL SERIALIZABLE` (SSI) sẽ phát hiện rw-antidependency và abort 1 bên.",
+				},
+				{
+					"id": "pgdr_6_4",
+					"q": "Tại sao một transaction `BEGIN; SELECT ...` để quên không `COMMIT` (trạng thái `idle in transaction`) suốt 3 tiếng có thể làm cả hệ thống chậm dần?",
+					"options": [
+						"Nó ghim mốc `xmin` toàn cục, khiến `Autovacuum` KHÔNG THỂ dọn dead tuples mới phát sinh trên mọi bảng -> Table/Index Bloat tăng vọt",
+						"Nó chiếm hết 100% dung lượng WAL log trên đĩa ngay lập tức",
+						"Nó khoá toàn bộ thao tác `SELECT` của các user khác",
+						"Nó tự động chuyển isolation level của toàn cluster sang Serializable",
+					],
+					"answer": 0,
+					"explain": "MVCC phải giữ lại mọi phiên bản dòng cũ phát sinh sau `xmin` của transaction đang mở. Vì vậy `idle_in_transaction_session_timeout` là cấu hình bắt buộc trên production.",
+				},
+				{
+					"id": "pgdr_6_5",
+					"q": "Trong PostgreSQL, mức `READ UNCOMMITTED` hoạt động thực tế như thế nào?",
+					"options": [
+						"Hoạt động y hệt `READ COMMITTED` — Postgres không bao giờ cho phép Dirty Read",
+						"Đọc được dữ liệu chưa commit của transaction khác đang chạy dở",
+						"Khoá toàn bộ bảng khi đọc để đảm bảo dữ liệu mới nhất",
+						"Báo lỗi cú pháp vì Postgres không có từ khoá `READ UNCOMMITTED`",
+					],
+					"answer": 0,
+					"explain": "Postgres chấp nhận cú pháp `READ UNCOMMITTED` theo chuẩn SQL nhưng ánh xạ nội bộ thành `READ COMMITTED` nhờ kiến trúc MVCC.",
+				},
+			],
+		},
+		{
+			"id": "drill_locks_deadlock",
+			"title": "Locks, FOR UPDATE, SKIP LOCKED & Deadlock (Lock Ordering)",
+			"summary": "Phá vỡ Circular Wait bằng Lock Ordering, bẫy ANY($1), lock_timeout, NOWAIT vs SKIP LOCKED.",
+			"questions": [
+				{
+					"id": "pgdr_7_1",
+					"q": "Vì sao câu `UPDATE inventory SET qty = qty - 1 WHERE id = ANY($1)` vẫn có thể gây Deadlock khi 2 request truyền cùng tập ID nhưng khác thứ tự (hoặc plan chọn Hash/Seq Scan)?",
+					"options": [
+						"Postgres không đảm bảo thứ tự khoá dòng trong `UPDATE ... WHERE id = ANY($1)`; phải khoá trước theo thứ tự cố định bằng CTE `SELECT id ... WHERE id = ANY($1) ORDER BY id FOR UPDATE`",
+						"Vì `ANY($1)` tự động nâng cấp lên `ACCESS EXCLUSIVE` lock toàn bảng",
+						"Vì `UPDATE` không lấy row lock ở Read Committed",
+						"Chỉ cần sort mảng `$1` ở tầng app là 100% chắc chắn Postgres sẽ khoá đúng thứ tự đó",
+					],
+					"answer": 0,
+					"explain": "Ngay cả khi mảng `$1` đã sort ở app, Planner có thể chọn Bitmap Heap Scan (theo thứ tự trang vật lý trên đĩa) hoặc Hash Join làm thứ tự chạm dòng khác nhau giữa các tx. Khoá tường minh trong CTE có `ORDER BY id FOR UPDATE` mới ép thứ tự acquire lock đồng nhất.",
+				},
+				{
+					"id": "pgdr_7_2",
+					"q": "Về mặt lý thuyết đồng thời, tại sao quy ước mọi transaction khoá dòng theo `ORDER BY id ASC` lại **triệt tiêu hoàn toàn Deadlock** giữa các lệnh đó?",
+					"options": [
+						"Nó phá vỡ điều kiện Circular Wait: đồ thị chờ (Wait-For Graph) trở thành đồ thị có hướng không chu trình (DAG)",
+						"Vì Postgres sẽ chuyển sang chạy tuần tự từng transaction một",
+						"Vì `ORDER BY id` làm Postgres bỏ qua row lock",
+						"Vì nó giảm `deadlock_timeout` xuống 0ms",
+					],
+					"answer": 0,
+					"explain": "Nếu một transaction chỉ có thể giữ lock `id = i` rồi xin thêm `id = j` với `j > i`, thì không bao giờ tồn tại chu trình `T1 -> T2 -> ... -> T1` trong Wait-For Graph.",
+				},
+				{
+					"id": "pgdr_7_3",
+					"q": "So sánh `FOR UPDATE NOWAIT` và `FOR UPDATE SKIP LOCKED`, cặp trường hợp sử dụng nào chuẩn nhất?",
+					"options": [
+						"`NOWAIT`: API cần fail-fast báo lỗi ngay (55P03) khi tài nguyên đang bận; `SKIP LOCKED`: Worker queue bỏ qua dòng đang bị worker khác giữ",
+						"`NOWAIT`: Dùng cho job queue; `SKIP LOCKED`: Dùng cho API thanh toán để chờ đến lượt",
+						"Cả hai đều chờ hết `lock_timeout` rồi mới trả lỗi",
+						"`SKIP LOCKED` vẫn có thể gây Deadlock giữa các worker",
+					],
+					"answer": 0,
+					"explain": "`NOWAIT` ném lỗi `55P03 (lock_not_available)` tức thì nếu dòng mục tiêu đang bị khoá. `SKIP LOCKED` lặng lẽ nhảy qua các dòng đang bị khoá để lấy dòng rảnh tiếp theo, giúp worker queue không bao giờ block nhau.",
+				},
+				{
+					"id": "pgdr_7_4",
+					"q": "Tại sao trong production nên đặt `SET LOCAL lock_timeout = '2s'` cho các migration DDL (`ALTER TABLE`) hoặc transaction nhạy cảm?",
+					"options": [
+						"Nếu `ALTER TABLE` (xin `ACCESS EXCLUSIVE`) phải chờ 1 query đọc đang chạy lâu, nó sẽ chặn toàn bộ `SELECT`/`INSERT` đến sau đứng xếp hàng sau nó -> `lock_timeout` ép nó huỷ sớm để không làm sập cả app",
+						"Để Postgres tự động kill các query đang chạy quá 2 giây",
+						"Để giảm thời gian chạy của Deadlock Detector xuống 2ms",
+						"Để tắt hoàn toàn row-level lock trên bảng đó",
+					],
+					"answer": 0,
+					"explain": "Hàng đợi lock trong Postgres là FIFO: 1 lệnh `ALTER TABLE` đứng chờ sẽ chặn sạch mọi `SELECT` mới phía sau! Đặt `lock_timeout` (kèm retry vòng lặp) giúp fail-fast an toàn thay vì gây Lock Queue Pile-up.",
+				},
+				{
+					"id": "pgdr_7_5",
+					"q": "Tham số `deadlock_timeout` (mặc định `1s`) có ý nghĩa chính xác là gì?",
+					"options": [
+						"Thời gian một transaction phải chờ lock trước khi Postgres kích hoạt bộ phát hiện Deadlock (Deadlock Detector) quét đồ thị chờ",
+						"Thời gian tối đa một transaction được phép chạy trước khi bị kill",
+						"Thời gian Postgres giữ row lock sau khi đã `COMMIT`",
+						"Khoảng thời gian retry tự động sau khi gặp Deadlock",
+					],
+					"answer": 0,
+					"explain": "Kiểm tra đồ thị chờ rất tốn CPU nếu chạy mỗi lần chờ lock. Vì đa số lock được nhả trong vài mili-giây, Postgres chỉ chạy Deadlock Detector sau khi 1 session chờ quá `deadlock_timeout` (mặc định 1s).",
+				},
+			],
+		},
+		{
+			"id": "drill_oversell_atomic",
+			"title": "Oversell & Atomic Update",
+			"summary": "Chống bán quá tồn kho (Flash Sale), bẫy Read-Then-Write, Idempotency Key & kiểm tra số dư ví.",
+			"questions": [
+				{
+					"id": "pgdr_8_1",
+					"q": "Trong Flash Sale 5.000 req/s, câu SQL nào chống bán âm tồn kho (`oversell`) vừa nhanh vừa an toàn ở mức cô lập mặc định Read Committed?",
+					"options": [
+						"UPDATE inventory SET qty = qty - $2 WHERE sku_id = $1 AND qty >= $2 RETURNING qty;",
+						"SELECT qty FROM inventory WHERE sku_id = $1; -- nếu đủ ở app thì chạy UPDATE qty = qty - $2",
+						"LOCK TABLE inventory IN EXCLUSIVE MODE; rồi SELECT và UPDATE",
+						"UPDATE inventory SET qty = qty - $2 WHERE sku_id = $1; rồi kiểm tra ở app nếu âm thì ROLLBACK",
+					],
+					"answer": 0,
+					"explain": "Atomic conditional `UPDATE ... WHERE qty >= $2 RETURNING qty` gộp bước kiểm tra và trừ vào 1 lệnh duy nhất: Postgres tự lấy row lock, đánh giá lại `WHERE qty >= $2` trên phiên bản mới nhất sau khi tx trước commit, và trả về 0 dòng nếu hết hàng.",
+				},
+				{
+					"id": "pgdr_8_2",
+					"q": "Giả sử bảng `inventory` đã dùng Atomic `UPDATE`, nên gắn thêm ràng buộc nào ở tầng schema như lớp phòng thủ cuối cùng (Defense-in-Depth)?",
+					"options": [
+						"ALTER TABLE inventory ADD CONSTRAINT chk_qty_non_neg CHECK (qty >= 0);",
+						"Tạo `UNIQUE INDEX` trên `(sku_id, qty)`",
+						"Đặt `qty` kiểu `SMALLINT`",
+						"Không cần constraint gì thêm vì `UPDATE` đã có `WHERE`",
+					],
+					"answer": 0,
+					"explain": "`CHECK (qty >= 0)` đảm bảo dù bất kỳ đoạn code hay script sửa tay nào chạy nhầm `UPDATE inventory SET qty = qty - 1` thiếu `WHERE`, DB vẫn chặn đứng không bao giờ để tồn kho âm.",
+				},
+				{
+					"id": "pgdr_8_3",
+					"q": "Khi trừ tồn kho thành công nhưng API bị timeout mạng khiến client gửi lại đúng request thanh toán đó lần 2, làm sao tránh trừ kho 2 lần?",
+					"options": [
+						"Gửi kèm `idempotency_key` (hoặc `order_id` duy nhất), `INSERT INTO stock_reservations(order_id, ...) ON CONFLICT DO NOTHING RETURNING id` trong CÙNG transaction với `UPDATE inventory`",
+						"Dùng `SELECT ... FOR UPDATE SKIP LOCKED` trên bảng `inventory`",
+						"Tăng `lock_timeout` lên 30 giây",
+						"Dùng `Repeatable Read` là tự động chống gửi trùng request",
+					],
+					"answer": 0,
+					"explain": "Isolation level chỉ bảo vệ các tx chạy đồng thời, không chặn 2 request giống hệt nhau đến nối tiếp. Lưu `order_id` / `idempotency_key` với `UNIQUE` constraint trong cùng DB transaction đảm bảo dù retry 10 lần cũng chỉ trừ kho đúng 1 lần.",
+				},
+				{
+					"id": "pgdr_8_4",
+					"q": "1 đơn hàng cần trừ tồn kho của 3 SKU khác nhau `[sku_3, sku_1, sku_2]`. Viết thế nào để vừa không oversell vừa không Deadlock?",
+					"options": [
+						"Trong 1 transaction: CTE `SELECT sku_id FROM inventory WHERE sku_id = ANY($1) ORDER BY sku_id FOR UPDATE`, sau đó `UPDATE` kiểm tra đủ `qty >= req.qty` cho cả 3 dòng (thiếu 1 dòng -> ROLLBACK)",
+						"Chạy 3 câu `UPDATE` riêng lẻ theo thứ tự mảng client gửi lên",
+						"Dùng `FOR UPDATE SKIP LOCKED` để bỏ qua SKU đang bận",
+						"Đặt `synchronous_commit = off` cho transaction trừ kho",
+					],
+					"answer": 0,
+					"explain": "Khoá tất cả SKU liên quan theo thứ tự `ORDER BY sku_id` trước để triệt tiêu Deadlock, kiểm tra đủ số lượng cho toàn bộ giỏ hàng; nếu bất kỳ SKU nào thiếu hàng (`updated_count < expected_count`), `ROLLBACK` toàn bộ đơn.",
+				},
+				{
+					"id": "pgdr_8_5",
+					"q": "Với 1 SKU siêu hot (10.000 req/s dồn vào 1 dòng duy nhất trên `inventory`), hàng đợi row lock trên Postgres bị nghẽn cổ chai. Kiến trúc Senior/Staff để scale bước tiếp theo là gì?",
+					"options": [
+						"Chia nhỏ tồn kho thành nhiều bucket/shard row (vd: `sku_id` tách thành 16 sub-rows) hoặc giữ slot bằng Redis `DECRBY` rồi đồng bộ bất đồng bộ/batch về Postgres",
+						"Đổi sang `ISOLATION LEVEL SERIALIZABLE` để chạy nhanh hơn",
+						"Thêm 10 Read Replica để chia tải `UPDATE inventory`",
+						"Xoá hết Index trên bảng `inventory` để `UPDATE` không cần khoá dòng",
+					],
+					"answer": 0,
+					"explain": "Read Replica chỉ xử lý `SELECT`, mọi `UPDATE` vẫn dồn về 1 Primary và tranh chấp cùng 1 row lock. Tách 1 SKU nóng thành N bucket rows (hoặc Redis atomic decrement + DB ledger) giúp phân tán contention trên nhiều dòng.",
+				},
+			],
 		},
 	],
 }
